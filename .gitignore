@@ -1,0 +1,12 @@
+userdata/
+cache/
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+*.spec
+启动助手_全屏置顶(管理员).bat
+启动助手_全屏置顶_管理员.bat
+启动助手_普通模式.bat
+一键关闭助手.bat

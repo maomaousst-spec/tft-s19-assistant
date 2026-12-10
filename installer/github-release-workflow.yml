@@ -1,0 +1,89 @@
+name: Build & Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version tag (e.g. v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies & PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Determine release version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ github.event.inputs.tag }}" }
+          if (-not $tag) { $tag = "v1.0.0" }
+          $ver = $tag.TrimStart("v")
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "ver=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build standalone Windows binary (PyInstaller + UAC Admin for Fullscreen Topmost)
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed --uac-admin `
+            --name TFT_S19_Assistant `
+            --add-data "assets;assets" `
+            --add-data "CHANGELOG.md;." `
+            --collect-all rapidocr_onnxruntime `
+            --collect-all onnxruntime `
+            main.py
+
+      - name: Build 1-click Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_out | Out-Null
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = (Get-Command iscc -ErrorAction Stop).Source }
+          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.ver }}" installer\setup.iss
+
+      - name: Build Portable ZIP archive
+        shell: pwsh
+        run: |
+          Copy-Item -Force stop.bat dist\TFT_S19_Assistant\stop.bat
+          Compress-Archive -Path "dist\TFT_S19_Assistant\*" `
+            -DestinationPath "release_out\TFT-S19-Assistant-Portable-${{ steps.ver.outputs.tag }}-win64.zip" `
+            -CompressionLevel Optimal
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release_out/TFT-S19-Assistant-Setup-*.exe
+            release_out/TFT-S19-Assistant-Portable-*.zip
+          body: |
+            ## TFT S19 Overlay Assistant ${{ steps.ver.outputs.tag }}
+
+            Free, open-source, read-only Windows overlay for TFT Set 19 (English & Chinese).
+
+            - **Installer**: `TFT-S19-Assistant-Setup-v${{ steps.ver.outputs.ver }}.exe`
+            - **Portable**: `TFT-S19-Assistant-Portable-${{ steps.ver.outputs.tag }}-win64.zip`
+
+            Full notes in [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md).

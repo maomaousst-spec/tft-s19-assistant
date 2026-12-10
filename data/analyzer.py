@@ -1,0 +1,1009 @@
+"""S19 Augment Tier Engine, Artifact/Radiant Holder Recommender, and Ctrl+5 OCR Screen Analyzer.
+
+100% read-only screen capture + offline Chinese OCR (RapidOCR) using normalized screen ratios
+so it works seamlessly across 720p, 1080p, 2K (1440p), and 4K (2160p) resolutions.
+"""
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+
+from data.live_stats import LiveMetaStats
+from data.official_fetcher import _parse_int
+from models import Augment, Champion, Equip, SeasonDataset, TeamComp, Trait
+
+
+@dataclass
+class AugmentAnalysis:
+    augment: Augment
+    tier: str                      # SS / S / A / B / C / D
+    category: str                  # 经济/D牌 | 战力 | 装备/神器 | 羁绊/转职 | 英雄专属 | 棱彩任务
+    summary: str
+    current_comp_fit: str = ""     # e.g. "🔥 适配当前阵容，强烈推荐！"
+    is_comp_bis: bool = False      # True when directly recommended for / high-synergy with selected comp
+    matching_comps: List[TeamComp] = field(default_factory=list)
+    score: float = 0.0
+    avg_placement: Optional[float] = None
+    top4_rate: Optional[float] = None
+    win_rate: Optional[float] = None
+    samples: int = 0
+    stage_summary: str = ""
+    data_source: str = "官方推荐估算"
+    screen_anchor_norm: Optional[Tuple[float, float]] = None  # (cx_norm, top_y_norm) on full game screen
+
+
+@dataclass
+class SpecialItemAnalysis:
+    equip: Equip
+    kind: str                      # "神器" | "光明"
+    tier: str                      # SS / S / A / B / C
+    note: str
+    best_holders: List[Champion] = field(default_factory=list)
+    current_comp_holders: List[Champion] = field(default_factory=list)
+    matching_comps: List[TeamComp] = field(default_factory=list)
+    score: float = 0.0
+    avg_placement: Optional[float] = None
+    top4_rate: Optional[float] = None
+    win_rate: Optional[float] = None
+    samples: int = 0
+    holder_stats: Dict[str, str] = field(default_factory=dict)  # champ_api -> "均排3.72 · 255场"
+    data_source: str = "版本强度评估"
+    screen_anchor_norm: Optional[Tuple[float, float]] = None  # (cx_norm, top_y_norm) on full game screen
+
+
+@dataclass
+class CompRecommendation:
+    comp: TeamComp
+    score: float
+    reasons: List[str] = field(default_factory=list)
+
+
+@dataclass
+class ScreenAnalysisResult:
+    detected_augments: List[AugmentAnalysis] = field(default_factory=list)
+    detected_items: List[SpecialItemAnalysis] = field(default_factory=list)
+    detected_traits: List[Trait] = field(default_factory=list)
+    detected_champions: List[Champion] = field(default_factory=list)
+    recommended_comps: List[CompRecommendation] = field(default_factory=list)
+    raw_texts: List[str] = field(default_factory=list)
+    error: str = ""
+
+
+# Curated S19 Artifact meta metadata: api_name -> (tier, role_profile, tactical_note)
+# role_profile: "as_carry" | "ad_carry" | "ap_caster" | "ap_dot" | "bruiser" | "tank" | "hp_tank" | "cc_tank" | "econ_as" | "flex"
+ARTIFACT_PROFILES: Dict[str, Tuple[str, str, str]] = {
+    "DA_Artifact_NavoriFlickerblade": ("SS", "as_carry", "无限叠攻速+双攻，攻速后排版本T0神装"),
+    "DA_Artifact_Dawncore":           ("SS", "ap_caster", "蓝条越放越短，高频法核质变神器"),
+    "DA_Artifact_Manazane":           ("SS", "ap_caster", "首次放技回110蓝，大招法核连续启动"),
+    "DA_Artifact_WitsEnd":            ("SS", "as_carry", "高频魔法附伤+全能法吸，攻速C/近战C极强"),
+    "DA_Artifact_Fishbones":          ("S",  "ad_carry", "+2射程随机点杀后排，射手/近战变远程神装"),
+    "DA_Artifact_RapidFireCannon":    ("S",  "bruiser",  "+1射程且击杀继续加距离，近战战士质变"),
+    "DA_Artifact_BlightingJewel":     ("S",  "ap_dot",   "持续法伤减魔抗并回蓝，毒伤/DOT法核专属级"),
+    "DA_Artifact_DeathsDefiance":     ("S",  "bruiser",  "50%伤害延缓结算，近战战士防暴毙神装"),
+    "DA_Artifact_ZhonyasParadox":     ("S",  "ap_caster", "40%血3秒金身无敌，前排法核/单核防切极强"),
+    "DA_Artifact_LightshieldCrest":   ("S",  "tank",     "双抗转全队高频护盾，高双抗主坦团战神装"),
+    "DA_Artifact_AegisOfDawn":        ("S",  "tank",     "偷护甲+按护甲回血，护卫/主宰主坦极硬"),
+    "DA_Artifact_AegisOfDusk":        ("S",  "tank",     "偷魔抗+按魔抗打伤，搭黎明圣盾触发翻倍"),
+    "DA_Artifact_SilvermereDawn":     ("S",  "bruiser",  "免控+普攻眩晕0.8秒，低攻速高爆发战士强配"),
+    "DA_Artifact_GamblersBlade":      ("S",  "as_carry", "30金满攻速+普攻打钱，前期连胜滚经济极强"),
+    "DA_Artifact_GoldCollector":      ("S",  "ad_carry", "12%斩杀+概率掉金币，前期打工/物理C收割"),
+    "DA_Artifact_MogulsMail":         ("S",  "hp_tank",  "挨打叠双抗血量+持续产金，前期单顶肉核神装"),
+    "DA_Artifact_HellfireHatchet":    ("S",  "bruiser",  "生命值转物伤+残血高攻速，血量战士强装"),
+    "DA_Artifact_TitanicHydra":       ("S",  "bruiser",  "血量+攻击转溅射AOE，重装战士清场利器"),
+    "DA_Artifact_Hullcrusher":        ("A",  "hp_tank",  "单顶+500血与双攻，单前排坦克/战士前期极强"),
+    "DA_Artifact_LudensTempest":      ("A",  "ap_caster", "击杀溢出伤害炸双目标，高爆发法核收割强"),
+    "DA_Artifact_LichBane":           ("A",  "ap_caster", "低蓝条放技强化普攻，高频施法英雄适配"),
+    "DA_Artifact_SeekersArmguard":    ("A",  "bruiser",  "参与击杀无限叠双抗法强，法系战士越打越肉"),
+    "DA_Artifact_InfinityForce":      ("A",  "bruiser",  "全属性均衡加成，战士/全能C万金油"),
+    "DA_Artifact_Mittens":            ("A",  "bruiser",  "免疫重伤灼烧+移速攻速，近战突进C怕重伤必拿"),
+    "DA_Artifact_StatikkShiv":        ("A",  "as_carry", "每3次普攻电6人，攻速法系/前期连胜神器"),
+    "DA_Item_Artifact_TalismanOfAscension": ("A", "hp_tank", "22秒后血量翻倍+120%增伤，极肉拖加时阵容强"),
+    "DA_Artifact_ForbiddenIdol":      ("A",  "tank",     "40%护盾转永久最大生命，自带高护盾坦克神装"),
+    "DA_Artifact_HorizonFocus":       ("A",  "cc_tank",  "眩晕目标劈30%最大生命雷电，强控前排专属"),
+    "DA_Artifact_EternalPact":        ("A",  "ap_caster", "绑定最高血前排，前排放技回蓝/阵亡加40法强"),
+    "DA_Artifact_CappaJuice":         ("A",  "ad_carry", "击杀叠帽子加双攻，前期早来滚雪球收益高"),
+    "DA_Artifact_TheIndomitable":     ("B",  "hp_tank",  "免控+15%血量并将目标拉近，防位移主坦功能装"),
+    "DA_Artifact_VoidGauntlet":       ("B",  "hp_tank",  "阵亡释放储存血量核爆，前排高血量坦克可用"),
+}
+
+# High-value universal S19 augment keywords for baseline tier estimation
+SS_AUG_KEYWORDS = (
+    "高级贷款", "升级咯", "闪若金鳞", "生日礼物", "棱彩门票", "耐心学习",
+    "纷乱头脑", "清晰头脑", "新人入队", "投资", "大买特买", "天涯若比邻",
+    "便携锻炉", "活体锻炉", "潘朵拉的装备", "悬枪济世", "四费增援",
+)
+S_AUG_KEYWORDS = (
+    "英雄福袋", "摇钱树", "上进心", "扩展包", "D个痛快", "物尽其用",
+    "天生二星", "团队建设", "治疗法球", "飞升", "源计划", "激昂墓志铭",
+    "珠光莲花", "潘朵拉的备战席", "利滚利", "对冲基金", "棱彩巡演",
+    "之冕", "之徽", "转职", "光明重构器", "光明圣物", "成吨", "剑之工匠", "法杖",
+)
+
+
+class S19RatingEngine:
+    """Computes S19 ratings, categories, and best holders driven by live Master+ stats + official comps."""
+
+    def __init__(
+        self,
+        ds: SeasonDataset,
+        all_comps: Sequence[TeamComp],
+        live_stats: Optional[LiveMetaStats] = None,
+    ) -> None:
+        self.ds = ds
+        self.all_comps = list(all_comps)
+        self.live_stats: LiveMetaStats = live_stats or LiveMetaStats()
+        self._aug_recomm_counts: Counter = Counter()
+        self._aug_replace_counts: Counter = Counter()
+        self._aug_to_comps: Dict[str, List[TeamComp]] = {}
+        self._base_item_holders: Dict[str, Counter] = {}
+        self._base_item_comp_hits: Counter = Counter()
+        self._base_item_to_comps: Dict[str, List[TeamComp]] = {}
+        self._champ_item_archetypes: Dict[str, Set[str]] = {}
+        self._champ_by_cn: Dict[str, Champion] = {}
+        self._build_indices()
+
+    def update_comps(self, all_comps: Sequence[TeamComp]) -> None:
+        self.all_comps = list(all_comps)
+        self._build_indices()
+
+    def update_live_stats(self, live_stats: LiveMetaStats) -> None:
+        self.live_stats = live_stats or LiveMetaStats()
+
+    def _find_champion_by_cn(self, name: str) -> Optional[Champion]:
+        raw = str(name or "").strip()
+        if not raw:
+            return None
+        if raw in self._champ_by_cn:
+            return self._champ_by_cn[raw]
+        base = re.split(r"[·•(（\s]", raw)[0]
+        if base in self._champ_by_cn:
+            return self._champ_by_cn[base]
+        for cn, ch in self._champ_by_cn.items():
+            if base and (cn.startswith(base) or base.startswith(cn)):
+                return ch
+        return None
+
+    def _build_indices(self) -> None:
+        self._aug_recomm_counts.clear()
+        self._aug_replace_counts.clear()
+        self._aug_to_comps.clear()
+        self._base_item_holders.clear()
+        self._base_item_comp_hits.clear()
+        self._base_item_to_comps.clear()
+        self._champ_item_archetypes.clear()
+        self._champ_by_cn.clear()
+        for ch in self.ds.champions.values():
+            self._champ_by_cn[ch.display_name] = ch
+            short = re.split(r"[·•(（\s]", ch.display_name)[0]
+            if short and short not in self._champ_by_cn:
+                self._champ_by_cn[short] = ch
+
+        tier_weight = {"SS": 3, "S": 2, "A": 1.5, "B": 1, "C": 0.7, "D": 0.5}
+
+        for comp in self.all_comps:
+            w = tier_weight.get(comp.tier, 1.0)
+            if comp.source == "官方严选":
+                w *= 1.5
+            for aid in comp.augments_recomm:
+                self._aug_recomm_counts[aid] += 1
+                self._aug_to_comps.setdefault(aid, []).append(comp)
+            for aid in comp.augments_replace:
+                self._aug_replace_counts[aid] += 1
+                if comp not in self._aug_to_comps.get(aid, []):
+                    self._aug_to_comps.setdefault(aid, []).append(comp)
+
+            seen_eq_in_comp: Set[str] = set()
+            for m in comp.members:
+                for eapi in m.items + m.backup_items:
+                    self._base_item_holders.setdefault(eapi, Counter())[m.champion_api] += w
+                    if eapi not in seen_eq_in_comp:
+                        self._base_item_comp_hits[eapi] += w
+                        self._base_item_to_comps.setdefault(eapi, []).append(comp)
+                        seen_eq_in_comp.add(eapi)
+
+        # Classify every champion's natural role archetype from S19 stats + item builds
+        for api, ch in self.ds.champions.items():
+            tags: Set[str] = set()
+            rng = _parse_int(ch.attack_range, 1)
+            skill = f"{ch.skill_name} {ch.skill_desc}"
+            top_eqs = [
+                self.ds.equips[e].name
+                for e, _ in self._base_item_holders_for_champ(api).most_common(5)
+                if e in self.ds.equips
+            ]
+            eq_txt = " ".join(top_eqs)
+
+            if rng >= 3:
+                if any(k in eq_txt for k in ("鬼索", "无尽", "轻语", "海妖", "死亡之刃", "巨人杀手")):
+                    tags.add("as_carry")
+                    tags.add("ad_carry")
+                if any(k in eq_txt for k in ("朔极", "蓝霸符", "珠光", "大天使", "莫雷洛", "虚空之杖", "灭世者")):
+                    tags.add("ap_caster")
+                if any(k in skill for k in ("持续", "每秒", "灼烧", "感染", "毒", "弹跳")):
+                    tags.add("ap_dot")
+                if not tags:
+                    tags.add("ad_carry" if "物理伤害" in skill else "ap_caster")
+            else:
+                if any(k in eq_txt for k in ("饮血", "泰坦", "斯特拉克", "正义", "夜之锋刃", "无尽")):
+                    tags.add("bruiser")
+                if any(k in eq_txt for k in ("石像鬼", "狂徒", "振奋", "日炎", "巨龙之爪", "棘刺", "薄暮", "冕卫")):
+                    tags.add("tank")
+                    tags.add("hp_tank")
+                if any(k in skill for k in ("眩晕", "击飞", "嘲讽", "控制")):
+                    tags.add("cc_tank")
+                if any(k in skill for k in ("护盾", "治疗", "回复", "最大生命")):
+                    tags.add("hp_tank")
+                    tags.add("tank")
+                if not tags:
+                    tags.add("tank" if _parse_int(ch.armor, 30) >= 45 else "bruiser")
+            self._champ_item_archetypes[api] = tags
+
+    def _base_item_holders_for_champ(self, champ_api: str) -> Counter:
+        c = Counter()
+        for eapi, holder_cnt in self._base_item_holders.items():
+            if champ_api in holder_cnt:
+                c[eapi] += holder_cnt[champ_api]
+        return c
+
+    def _classify_augment(self, aug: Augment) -> str:
+        text = f"{aug.name} {aug.description}"
+        if "棱彩巡演" in aug.name or "棱彩" in aug.name and "任务" in text:
+            return "棱彩任务"
+        if "专属" in aug.name or "的技能" in text or "获得1个【" in text and "最强大的那个" in text:
+            return "英雄专属"
+        if any(k in aug.name for k in ("之徽", "之冕", "之魂", "纹章", "转职")) or "纹章" in text:
+            return "羁绊/转职"
+        if any(k in text for k in ("金币", "刷新", "经验值", "升级", "利息", "商店", "回合", "连胜", "连败")):
+            return "经济/D牌"
+        if any(k in text for k in ("神器", "光明", "锻造器", "成装", "基础装备", "散件", "窃贼手套", "装备")):
+            return "装备/神器"
+        return "战力"
+
+    def _lookup_live_augment(self, aug: Augment):
+        amap = self.live_stats.augments_by_name
+        if not amap:
+            return None
+        raw = aug.name.strip()
+        if raw in amap:
+            return amap[raw]
+        no_plus = raw.rstrip("+").strip()
+        if no_plus in amap:
+            return amap[no_plus]
+        # Strip trailing Roman numeral ("剑之工匠 II" -> "剑之工匠")
+        base = re.sub(r"\s*(?:III|II|I|Ⅲ|Ⅱ|Ⅰ)$", "", no_plus).strip()
+        if base in amap:
+            return amap[base]
+        # Add Roman numeral matching augment tier ("电火花" tier 2 -> "电火花 II")
+        roman = {1: "I", 2: "II", 3: "III"}.get(aug.tier, "")
+        if roman:
+            for cand in (f"{base} {roman}", f"{base}{roman}"):
+                if cand in amap:
+                    return amap[cand]
+        # High-similarity single-character localization variant ("金鳞精萃" <-> "金鳞精粹", "8级D干的传说" <-> "8级嘀干的传说")
+        if len(base) >= 4:
+            for k, v in amap.items():
+                kb = re.sub(r"\s*(?:III|II|I|\++)$", "", k).strip()
+                if len(kb) == len(base):
+                    diffs = sum(1 for a, b in zip(base, kb) if a != b)
+                    if diffs == 1:
+                        return v
+        return None
+
+    def rate_augment(
+        self,
+        aug: Augment,
+        current_comp: Optional[TeamComp] = None,
+    ) -> AugmentAnalysis:
+        cat = self._classify_augment(aug)
+        rec = self._aug_recomm_counts.get(aug.api_name, 0) + self._aug_recomm_counts.get(aug.hex_id, 0)
+        rep = self._aug_replace_counts.get(aug.api_name, 0) + self._aug_replace_counts.get(aug.hex_id, 0)
+
+        # Look up real-time high-elo live stats first (data-driven S/A/B/C/D rating!)
+        live = self._lookup_live_augment(aug)
+
+        # Find comps directly recommending this augment OR sharing any trait mentioned in its name/desc
+        mentioned_traits: List[Trait] = []
+        aug_text = f"{aug.name} {aug.description}"
+        for tr in self.ds.traits.values():
+            if len(tr.name) >= 2 and (f"【{tr.name}】" in aug_text or tr.name in aug.name):
+                mentioned_traits.append(tr)
+
+        matched: List[TeamComp] = list(
+            self._aug_to_comps.get(aug.api_name, []) or self._aug_to_comps.get(aug.hex_id, [])
+        )
+        seen_ids = {c.comp_id for c in matched}
+        if mentioned_traits:
+            t_ids = {t.api_name for t in mentioned_traits}
+            for comp in self.all_comps:
+                if comp.comp_id in seen_ids:
+                    continue
+                cnt = sum(
+                    1 for m in comp.members
+                    if m.champion_api in self.ds.champions
+                    and (set(self.ds.champions[m.champion_api].all_trait_ids) & t_ids)
+                )
+                if cnt >= 2:
+                    matched.append(comp)
+                    seen_ids.add(comp.comp_id)
+
+        # Fit against current selected comp
+        fit_note = ""
+        fit_bonus = 0.0
+        is_comp_bis = False
+        if current_comp:
+            if aug.api_name in current_comp.augments_recomm or aug.hex_id in current_comp.augments_recomm:
+                fit_note = f"🔥 适配当前阵容，建议优先拿！"
+                fit_bonus = 18.0
+                is_comp_bis = True
+            elif aug.api_name in current_comp.augments_replace or aug.hex_id in current_comp.augments_replace:
+                fit_note = "✓ 当前阵容备选推荐"
+                fit_bonus = 8.0
+            elif mentioned_traits:
+                cur_tids = set()
+                for m in current_comp.members:
+                    ch = self.ds.champions.get(m.champion_api)
+                    if ch:
+                        cur_tids.update(ch.all_trait_ids)
+                hits = [t.name for t in mentioned_traits if t.api_name in cur_tids]
+                if hits:
+                    fit_note = f"🔥 精准契合当前阵容【{'/'.join(hits[:2])}】"
+                    fit_bonus = 12.0
+                    if live is None or live.avg_placement <= 4.35:
+                        is_comp_bis = True
+
+        if live is not None and live.samples >= 15:
+            tier = live.tier
+            # Lower avg_placement = higher score (e.g., 3.5 -> ~92, 4.2 -> ~68, 4.8 -> ~47)
+            tier_base = {"SS": 92.0, "S": 82.0, "A": 70.0, "B": 58.0, "C": 46.0, "D": 35.0}.get(tier, 55.0)
+            perf_adj = (4.50 - live.avg_placement) * 18.0
+            score = tier_base + perf_adj * 0.45 + fit_bonus
+            avg_p = live.avg_placement
+            top4 = live.top4_rate
+            win = live.win_rate
+            samples = live.samples
+            stage_s = live.stage_summary
+            data_src = "实时大数据"
+        else:
+            # Cap unrated fallback score below live-data SS/S outliers so real data always leads
+            score = 46.0 + min(18.0, rec * 8.0 + rep * 3.5) + fit_bonus * 0.6
+            if aug.tier == 3:
+                score += 3.0
+            if any(k in aug.name for k in SS_AUG_KEYWORDS):
+                score += 10.0
+            elif any(k in aug.name for k in S_AUG_KEYWORDS):
+                score += 6.0
+            if cat in ("经济/D牌", "装备/神器"):
+                score += 3.0
+            score = min(74.0, score)
+            if score >= 68:
+                tier = "S"
+            elif score >= 56:
+                tier = "A"
+            elif score >= 48:
+                tier = "B"
+            else:
+                tier = "C"
+            avg_p = None
+            top4 = None
+            win = None
+            samples = 0
+            stage_s = ""
+            data_src = "官方推荐估算"
+
+        desc_short = aug.description.replace("\n", " ")
+        if len(desc_short) > 64:
+            desc_short = desc_short[:64] + "…"
+
+        return AugmentAnalysis(
+            augment=aug,
+            tier=tier,
+            category=cat,
+            summary=desc_short,
+            current_comp_fit=fit_note,
+            is_comp_bis=is_comp_bis,
+            matching_comps=matched[:4],
+            score=score,
+            avg_placement=avg_p,
+            top4_rate=top4,
+            win_rate=win,
+            samples=samples,
+            stage_summary=stage_s,
+            data_source=data_src,
+        )
+
+    def _find_base_equip_for_radiant(self, radiant: Equip) -> Optional[Equip]:
+        clean_name = re.sub(r"^(?:光明版|棱彩版|光明|璀璨)", "", radiant.name).strip()
+        for eq in self.ds.equips.values():
+            if eq.item_type == "2" and eq.name == clean_name:
+                return eq
+        clean_api = re.sub(r"_?Radiant$", "", radiant.api_name, flags=re.I)
+        if clean_api in self.ds.equips:
+            return self.ds.equips[clean_api]
+        return None
+
+    def rate_special_item(
+        self,
+        eq: Equip,
+        current_comp: Optional[TeamComp] = None,
+    ) -> SpecialItemAnalysis:
+        is_emblem = (eq.item_type == "5") or eq.is_emblem
+        is_radiant = (not is_emblem) and ((eq.item_type == "3") or ("光明" in eq.name) or ("Radiant" in eq.api_name))
+        kind = "纹章" if is_emblem else ("光明" if is_radiant else "神器")
+
+        best_holders: List[Champion] = []
+        holder_stats: Dict[str, str] = {}
+        matching_comps: List[TeamComp] = []
+        score = 60.0
+        avg_p: Optional[float] = None
+        top4: Optional[float] = None
+        win: Optional[float] = None
+        samples = 0
+        data_src = "版本强度评估"
+
+        # 1. Check real-time live stats for this Artifact / Radiant / Emblem!
+        live = self.live_stats.items_by_name.get(eq.name)
+        if live is None and is_radiant:
+            # Handle minor prefix variation ("光明版X" vs "光明X")
+            alt = eq.name.replace("光明版", "光明") if "光明版" in eq.name else eq.name.replace("光明", "光明版", 1)
+            live = self.live_stats.items_by_name.get(alt)
+        if live is None and is_emblem:
+            # Handle minor CN shortening ("音乐制作人纹章" -> "制作人纹章")
+            alt_em = eq.name.replace("音乐", "")
+            live = self.live_stats.items_by_name.get(alt_em)
+
+        if is_emblem:
+            tier = "A"
+            score = 60.0
+            note = eq.effect.replace("\n", " ")[:54] if eq.effect else "提供对应羁绊加成，可高开羁绊或凑九五羁绊数"
+            if eq.trait_api_id:
+                for comp in self.all_comps:
+                    cnt = sum(
+                        1 for m in comp.members
+                        if m.champion_api in self.ds.champions
+                        and eq.trait_api_id in self.ds.champions[m.champion_api].all_trait_ids
+                    )
+                    if cnt >= 2:
+                        matching_comps.append(comp)
+                    if len(matching_comps) >= 4:
+                        break
+        elif is_radiant:
+            base = self._find_base_equip_for_radiant(eq)
+            if base:
+                hits = self._base_item_comp_hits.get(base.api_name, 0.0)
+                score = 52.0 + min(38.0, hits * 1.4)
+                holder_cnt = self._base_item_holders.get(base.api_name, Counter())
+                for capi, _ in holder_cnt.most_common(6):
+                    if capi in self.ds.champions:
+                        best_holders.append(self.ds.champions[capi])
+                matching_comps = self._base_item_to_comps.get(base.api_name, [])[:4]
+                tier = "SS" if score >= 76 else ("S" if score >= 65 else ("A" if score >= 56 else "B"))
+                note = f"「{base.name}」的超级光明升级版，适合刚需该装的核心弈子"
+            else:
+                tier = "A"
+                note = "光明装备，基础属性与特效大幅强化"
+        else:
+            # Artifact (type == 6)
+            prof = ARTIFACT_PROFILES.get(eq.api_name)
+            if prof:
+                tier, role, note = prof
+                score = {"SS": 86.0, "S": 74.0, "A": 62.0, "B": 50.0}.get(tier, 60.0)
+            else:
+                tier, role, note = ("A", "bruiser", eq.effect[:45])
+                score = 60.0
+
+            # Archetype-based fallback holders
+            scored_champs: List[Tuple[float, Champion]] = []
+            for api, ch in self.ds.champions.items():
+                tags = self._champ_item_archetypes.get(api, set())
+                fit = 0.0
+                if role in tags:
+                    fit += 10.0
+                elif role == "ap_dot" and "ap_caster" in tags:
+                    fit += 6.0
+                elif role == "as_carry" and "ad_carry" in tags:
+                    fit += 6.0
+                elif role in ("hp_tank", "cc_tank") and "tank" in tags:
+                    fit += 6.0
+                if fit > 0:
+                    freq = sum(self._base_item_holders_for_champ(api).values())
+                    scored_champs.append((fit + ch.cost * 1.6 + min(8.0, freq * 0.4), ch))
+            scored_champs.sort(key=lambda x: x[0], reverse=True)
+            best_holders = [ch for _, ch in scored_champs[:6]]
+
+        # Override tier, score, and top holders with REAL live Master+ Bayesian-adjusted data when available!
+        if live is not None and live.samples >= 15:
+            tier = live.tier
+            avg_p = live.avg_placement
+            top4 = live.top4_rate
+            win = live.win_rate
+            samples = live.samples
+            data_src = "实时大数据"
+            tier_base = {"SS": 92.0, "S": 80.0, "A": 68.0, "B": 56.0, "C": 44.0}.get(tier, 60.0)
+            score = tier_base + (4.45 - live.bayes_avg) * 16.0
+            if not is_emblem and not is_radiant and live.pick_rate < 0.50:
+                note = f"【小众特化·出场仅{live.pick_rate:.2f}%，仅特定前排/体系适用】" + note
+
+            live_champs: List[Champion] = []
+            seen_apis: Set[str] = set()
+            for hu in live.top_units:
+                ch = self._find_champion_by_cn(hu.unit_name)
+                if ch and ch.api_name not in seen_apis:
+                    live_champs.append(ch)
+                    seen_apis.add(ch.api_name)
+                    holder_stats[ch.api_name] = f"带此装均排 {hu.avg_placement:.2f} · 前四 {hu.top4_rate:.0f}%（{hu.samples}场）"
+            # Pad with fallback holders if fewer than 5 live units
+            for ch in best_holders:
+                if ch.api_name not in seen_apis:
+                    live_champs.append(ch)
+                    seen_apis.add(ch.api_name)
+                if len(live_champs) >= 6:
+                    break
+            if live_champs:
+                best_holders = live_champs
+
+        if not matching_comps and best_holders:
+            top_apis = {c.api_name for c in best_holders[:5]}
+            for comp in self.all_comps:
+                if any(m.champion_api in top_apis and (m.is_carry or m.items) for m in comp.members):
+                    matching_comps.append(comp)
+                if len(matching_comps) >= 4:
+                    break
+
+        # Highlight best holders IN THE USER'S CURRENT COMP
+        cur_holders: List[Champion] = []
+        if current_comp:
+            best_set = {c.api_name for c in best_holders[:6]}
+            for m in current_comp.members:
+                ch = self.ds.champions.get(m.champion_api)
+                if not ch:
+                    continue
+                if m.champion_api in best_set:
+                    cur_holders.append(ch)
+            if not cur_holders and not is_radiant:
+                role = ARTIFACT_PROFILES.get(eq.api_name, ("A", "bruiser", ""))[1]
+                for m in current_comp.members:
+                    ch = self.ds.champions.get(m.champion_api)
+                    if ch and role in self._champ_item_archetypes.get(ch.api_name, set()):
+                        cur_holders.append(ch)
+            cur_holders = cur_holders[:3]
+
+        return SpecialItemAnalysis(
+            equip=eq,
+            kind=kind,
+            tier=tier,
+            note=note,
+            best_holders=best_holders[:5],
+            current_comp_holders=cur_holders,
+            matching_comps=matching_comps[:4],
+            score=score,
+            avg_placement=avg_p,
+            top4_rate=top4,
+            win_rate=win,
+            samples=samples,
+            holder_stats=holder_stats,
+            data_source=data_src,
+        )
+
+    def recommend_comps(
+        self,
+        augments: Sequence[AugmentAnalysis],
+        items: Sequence[SpecialItemAnalysis],
+        traits: Sequence[Trait],
+        champions: Sequence[Champion],
+    ) -> List[CompRecommendation]:
+        """Rank all loaded S19 comps based on screen-detected traits, champions, augments, and items."""
+        trait_ids = {t.api_name for t in traits}
+        trait_names = {t.api_name: t.name for t in traits}
+        champ_apis = {c.api_name for c in champions}
+        champ_names = {c.api_name: c.display_name for c in champions}
+        aug_ids = {a.augment.api_name for a in augments} | {a.augment.hex_id for a in augments}
+        aug_by_id = {}
+        for a in augments:
+            aug_by_id[a.augment.api_name] = a.augment.name
+            aug_by_id[a.augment.hex_id] = a.augment.name
+        item_holder_apis: Dict[str, List[str]] = {}
+        for it in items:
+            for h in it.best_holders:
+                item_holder_apis.setdefault(h.api_name, []).append(it.equip.name)
+
+        tier_bonus = {"SS": 10.0, "S": 7.0, "A": 4.0, "B": 1.5, "C": 0.0, "D": -2.0}
+        recs: List[CompRecommendation] = []
+
+        for comp in self.all_comps:
+            score = tier_bonus.get(comp.tier, 0.0)
+            reasons: List[str] = []
+
+            # 1. Augment match
+            hit_augs = [
+                aug_by_id[x] for x in comp.augments_recomm if x in aug_by_id
+            ]
+            if hit_augs:
+                score += 28.0 * len(hit_augs)
+                reasons.append(f"优先符文:{'/'.join(dict.fromkeys(hit_augs))}")
+            else:
+                rep_augs = [aug_by_id[x] for x in comp.augments_replace if x in aug_by_id]
+                if rep_augs:
+                    score += 14.0 * len(rep_augs)
+                    reasons.append(f"适配符文:{'/'.join(dict.fromkeys(rep_augs))}")
+
+            # 2. Trait synergy match (reward BOTH breadth of distinct active traits AND depth!)
+            if trait_ids:
+                comp_trait_counts: Counter = Counter()
+                for m in comp.members:
+                    ch = self.ds.champions.get(m.champion_api)
+                    if ch:
+                        for tid in ch.all_trait_ids:
+                            if tid in trait_ids:
+                                comp_trait_counts[tid] += 1
+                if comp_trait_counts:
+                    matched_t = []
+                    distinct_active = sum(1 for _, c in comp_trait_counts.items() if c >= 2)
+                    score += distinct_active * 14.0
+                    for tid, cnt in comp_trait_counts.most_common(4):
+                        score += min(cnt, 5) * 4.5
+                        matched_t.append(f"{trait_names[tid]}({cnt})")
+                    reasons.append("羁绊:" + "+".join(matched_t[:3]))
+
+            # 3. Champion match (shop / board champions!)
+            if champ_apis:
+                hit_c = []
+                for m in comp.members:
+                    if m.champion_api in champ_apis:
+                        ch = self.ds.champions.get(m.champion_api)
+                        w = 12.0 if (m.is_carry or m.is_three_star) else 5.5
+                        if ch and ch.cost >= 4:
+                            w += 5.0
+                        score += w
+                        hit_c.append(champ_names[m.champion_api])
+                if hit_c:
+                    reasons.append("来牌:" + "/".join(hit_c[:3]))
+
+            # 4. Special item (Artifact / Radiant) holder match
+            if item_holder_apis:
+                hit_it = []
+                for m in comp.members:
+                    if m.champion_api in item_holder_apis and (m.is_carry or m.items):
+                        score += 15.0
+                        hit_it.append(f"{self.ds.champions[m.champion_api].display_name}配{item_holder_apis[m.champion_api][0]}")
+                if hit_it:
+                    reasons.append("装备:" + hit_it[0])
+
+            if reasons:
+                if comp.source == "表格导入":
+                    score += 3.0
+                elif comp.source == "官方严选":
+                    score += 2.0
+                recs.append(CompRecommendation(comp=comp, score=score, reasons=reasons))
+
+        recs.sort(key=lambda r: r.score, reverse=True)
+        return recs[:25]
+
+
+def _clean_ocr_text(s: str) -> str:
+    return re.sub(r"[\s·•【】\[\]()（）:：\-—_+/\\|,.，。!！?？]+", "", str(s or "")).lower()
+
+
+def _is_cjk(s: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in s)
+
+
+def _fuzzy_match_name(ocr_clean: str, target_clean: str) -> bool:
+    if not ocr_clean or not target_clean:
+        return False
+    if target_clean in ocr_clean:
+        return True
+    n_t = len(target_clean)
+    n_o = len(ocr_clean)
+    if _is_cjk(target_clean):
+        # CJK-only character-overlap tolerance (never run bag-of-chars on 26-letter English!)
+        # Allow 1-character OCR slip for >= 4 char Chinese names (e.g. 黄昏圣质 -> 黄昏圣盾)
+        if n_t >= 4 and abs(n_o - n_t) <= 1:
+            common = sum(1 for ch in target_clean if ch in ocr_clean)
+            if common >= n_t - 1:
+                return True
+        # Allow 1-2 char slip on >= 5 char Chinese names with matching prefix+suffix (e.g. 纳沃乐刃 -> 纳沃利迅刃)
+        if n_t >= 5 and n_o >= 3 and abs(n_o - n_t) <= 2:
+            if ocr_clean[:2] == target_clean[:2] and ocr_clean[-1] == target_clean[-1]:
+                common = sum(1 for ch in target_clean if ch in ocr_clean)
+                if common >= 3:
+                    return True
+        if n_t >= 3 and n_o >= n_t - 1:
+            common = sum(1 for ch in target_clean if ch in ocr_clean)
+            if common / n_t >= 0.8 and abs(n_o - n_t) <= 3:
+                return True
+        return False
+    # English / ASCII: strict sequence similarity (prevents random words matching English item/augment names!)
+    if n_t >= 5 and abs(n_o - n_t) <= 3:
+        from difflib import SequenceMatcher
+        if SequenceMatcher(None, ocr_clean, target_clean).ratio() >= 0.85:
+            return True
+    return False
+
+
+# Wide, safe normalized screen bands for Augment (mid) & Anvil (bottom) detection across 720p..4K
+AUG_STRIP_NORM: Tuple[float, float, float, float] = (0.12, 0.30, 0.88, 0.60)
+ANVIL_STRIP_NORM: Tuple[float, float, float, float] = (0.16, 0.84, 0.84, 0.98)
+_FAST_MAX_SIDE = 960
+
+
+class ScreenOCRAnalyzer:
+    """Fast, rock-solid offline RapidOCR engine for Augment/Anvil auto-detection & Ctrl+5 analysis."""
+
+    def __init__(self) -> None:
+        import threading
+        self._ocr = None
+        self._init_error: str = ""
+        self._ocr_lock = threading.Lock()
+        self._tables_ds_id: int = 0
+        self._aug_pairs: List[Tuple[Augment, str]] = []
+        self._eq_pairs: List[Tuple[Equip, str]] = []
+        self._trait_pairs: List[Tuple[Trait, str]] = []
+        self._champ_pairs: List[Tuple[Champion, str]] = []
+
+    def _ensure_ocr(self):
+        if self._ocr is not None or self._init_error:
+            return self._ocr
+        with self._ocr_lock:
+            if self._ocr is not None or self._init_error:
+                return self._ocr
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+                # det_limit_type="max" avoids RapidOCR's default min=736 12x upscaling trap while
+                # keeping full true aspect ratio & crisp detection across 720p / 1080p / 2K / 4K!
+                self._ocr = RapidOCR(
+                    use_angle_cls=False,
+                    det_limit_type="max",
+                    det_limit_side_len=_FAST_MAX_SIDE,
+                    intra_op_num_threads=4,
+                    inter_op_num_threads=1,
+                )
+            except Exception as exc:
+                self._init_error = f"OCR 初始化失败：{exc}"
+        return self._ocr
+
+    def warmup(self) -> None:
+        """Background startup warmup so the very first Augment/Anvil pops up immediately."""
+        ocr = self._ensure_ocr()
+        if ocr is None:
+            return
+        try:
+            dummy = np.zeros((224, 960, 3), dtype=np.uint8)
+            with self._ocr_lock:
+                ocr(dummy, use_cls=False)
+        except Exception:
+            pass
+
+    def _ensure_match_tables(self, ds: SeasonDataset) -> None:
+        ds_id = id(ds)
+        if self._tables_ds_id == ds_id and self._aug_pairs:
+            return
+        unique_augs: Dict[str, Augment] = {a.name: a for a in ds.augments.values()}
+        aug_pairs: List[Tuple[Augment, str]] = []
+        for a in unique_augs.values():
+            cn = _clean_ocr_text(a.name)
+            if len(cn) >= 2:
+                aug_pairs.append((a, cn))
+            en = _clean_ocr_text(a.en_name)
+            if len(en) >= 4 and en != cn:
+                aug_pairs.append((a, en))
+        aug_pairs.sort(key=lambda x: len(x[1]), reverse=True)
+
+        special_equips = [e for e in ds.equips.values() if e.is_show and (e.item_type in ("3", "6"))]
+        eq_pairs: List[Tuple[Equip, str]] = []
+        for e in special_equips:
+            cn = _clean_ocr_text(e.name)
+            if len(cn) >= 2:
+                eq_pairs.append((e, cn))
+            en = _clean_ocr_text(e.en_name)
+            if len(en) >= 4 and en != cn:
+                eq_pairs.append((e, en))
+        eq_pairs.sort(key=lambda x: len(x[1]), reverse=True)
+
+        trait_pairs: List[Tuple[Trait, str]] = []
+        for tr in ds.traits.values():
+            cn = _clean_ocr_text(tr.name)
+            if len(cn) >= 2:
+                trait_pairs.append((tr, cn))
+            en = _clean_ocr_text(tr.en_name)
+            if len(en) >= 3 and en != cn:
+                trait_pairs.append((tr, en))
+        trait_pairs.sort(key=lambda x: len(x[1]), reverse=True)
+
+        champ_pairs: List[Tuple[Champion, str]] = []
+        for ch in ds.champions.values():
+            cn = _clean_ocr_text(ch.display_name)
+            if len(cn) >= 1:
+                champ_pairs.append((ch, cn))
+            en = _clean_ocr_text(ch.en_name)
+            if len(en) >= 3 and en != cn:
+                champ_pairs.append((ch, en))
+        champ_pairs.sort(key=lambda x: len(x[1]), reverse=True)
+
+        self._aug_pairs = aug_pairs
+        self._eq_pairs = eq_pairs
+        self._trait_pairs = trait_pairs
+        self._champ_pairs = champ_pairs
+        self._tables_ds_id = ds_id
+
+    def _ocr_crop(
+        self,
+        img_rgb: np.ndarray,
+        box_norm: Tuple[float, float, float, float],
+        max_width: int = 800,
+    ) -> List[Tuple[str, float, float]]:
+        """Run OCR on normalized (x0, y0, x1, y1) crop; returns (text, full_cx_norm, full_top_y_norm)."""
+        ocr = self._ensure_ocr()
+        if ocr is None:
+            return []
+        h, w = img_rgb.shape[:2]
+        x0 = max(0, int(w * box_norm[0]))
+        y0 = max(0, int(h * box_norm[1]))
+        x1 = min(w, int(w * box_norm[2]))
+        y1 = min(h, int(h * box_norm[3]))
+        if x1 - x0 < 20 or y1 - y0 < 20:
+            return []
+        crop = img_rgb[y0:y1, x0:x1]
+        ch, cw = crop.shape[:2]
+        if cw > max_width:
+            scale = float(max_width) / cw
+            from PIL import Image
+            pil = Image.fromarray(crop).resize((int(cw * scale), int(ch * scale)), Image.Resampling.BILINEAR)
+            crop = np.array(pil)
+        with self._ocr_lock:
+            res, _ = ocr(crop, use_cls=False)
+        out: List[Tuple[str, float, float]] = []
+        bw = box_norm[2] - box_norm[0]
+        bh = box_norm[3] - box_norm[1]
+        if res:
+            for item in res:
+                pts, txt, conf = item[0], str(item[1]), float(item[2])
+                if conf >= 0.45 and txt.strip():
+                    local_cx = sum(p[0] for p in pts) / 4.0 / max(1, crop.shape[1])
+                    local_top_y = min(p[1] for p in pts) / max(1, crop.shape[0])
+                    full_cx = box_norm[0] + local_cx * bw
+                    full_ty = box_norm[1] + local_top_y * bh
+                    out.append((txt.strip(), full_cx, full_ty))
+        return out
+
+    def _match_augments_and_items(
+        self,
+        center_hits: List[Tuple[str, float, float]],
+        extra_item_hits: List[Tuple[str, float, float]],
+        ds: SeasonDataset,
+        rating_engine: S19RatingEngine,
+        current_comp: Optional[TeamComp],
+    ) -> Tuple[List[AugmentAnalysis], List[SpecialItemAnalysis]]:
+        self._ensure_match_tables(ds)
+        matched_augs: List[Tuple[float, float, Augment]] = []
+        seen_aug_names: Set[str] = set()
+        for txt, cx, ty in center_hits:
+            ct = _clean_ocr_text(txt)
+            if len(ct) < 2:
+                continue
+            for aug, target in self._aug_pairs:
+                if aug.name in seen_aug_names:
+                    continue
+                if _fuzzy_match_name(ct, target):
+                    matched_augs.append((cx, ty, aug))
+                    seen_aug_names.add(aug.name)
+                    break
+        matched_augs.sort(key=lambda x: x[0])
+        det_augs: List[AugmentAnalysis] = []
+        for cx, ty, aug in matched_augs[:4]:
+            an = rating_engine.rate_augment(aug, current_comp)
+            an.screen_anchor_norm = (cx, ty)
+            det_augs.append(an)
+
+        matched_items: List[Tuple[float, float, Equip]] = []
+        seen_eq: Set[str] = set()
+        for txt, cx, ty in center_hits + extra_item_hits:
+            ct = _clean_ocr_text(txt)
+            if len(ct) < 2:
+                continue
+            for eq, target in self._eq_pairs:
+                if eq.api_name in seen_eq:
+                    continue
+                if _fuzzy_match_name(ct, target):
+                    matched_items.append((cx, ty, eq))
+                    seen_eq.add(eq.api_name)
+                    break
+        matched_items.sort(key=lambda x: x[0])
+        det_items: List[SpecialItemAnalysis] = []
+        for cx, ty, eq in matched_items[:5]:
+            it = rating_engine.rate_special_item(eq, current_comp)
+            it.screen_anchor_norm = (cx, ty)
+            det_items.append(it)
+        return det_augs, det_items
+
+    def detect_choices_fast(
+        self,
+        full_img_rgb: np.ndarray,
+        ds: SeasonDataset,
+        rating_engine: S19RatingEngine,
+        current_comp: Optional[TeamComp] = None,
+    ) -> ScreenAnalysisResult:
+        """Fast, aspect-ratio-preserving auto-detector for Augment (mid) & Anvil (bottom) screens.
+
+        Uses wide safe bands with true aspect ratio (never squashes text) and skips Anvil OCR
+        immediately whenever >=2 Augments are already detected!
+        """
+        res = ScreenAnalysisResult()
+        if self._ensure_ocr() is None:
+            return res
+
+        # Pass 1: Wide safe Augment band (0.12..0.88, 0.30..0.60) preserving true aspect ratio!
+        aug_hits = self._ocr_crop(full_img_rgb, AUG_STRIP_NORM, max_width=960)
+        det_augs, det_items_mid = self._match_augments_and_items(aug_hits, [], ds, rating_engine, current_comp)
+        if len(det_augs) >= 2:
+            res.detected_augments = det_augs
+            return res
+
+        # Pass 2: Only scan bottom Artifact/Radiant Anvil band if Augment screen wasn't active!
+        anvil_hits = self._ocr_crop(full_img_rgb, ANVIL_STRIP_NORM, max_width=1024)
+        _, det_items = self._match_augments_and_items([], anvil_hits, ds, rating_engine, current_comp)
+        all_items = det_items if len(det_items) >= len(det_items_mid) else det_items_mid
+        if len(all_items) >= 2:
+            res.detected_items = all_items
+        return res
+
+    def analyze_image(
+        self,
+        img_rgb: np.ndarray,
+        ds: SeasonDataset,
+        rating_engine: S19RatingEngine,
+        current_comp: Optional[TeamComp] = None,
+    ) -> ScreenAnalysisResult:
+        res = ScreenAnalysisResult()
+        if self._ensure_ocr() is None:
+            res.error = self._init_error or "离线 OCR 引擎不可用"
+            return res
+        self._ensure_match_tables(ds)
+
+        # Full safe center band (works on every resolution & every Augment/Anvil layout!)
+        center_hits = self._ocr_crop(img_rgb, (0.12, 0.24, 0.88, 0.78), max_width=960)
+        trait_hits = self._ocr_crop(img_rgb, (0.00, 0.14, 0.20, 0.78), max_width=440)
+        shop_hits = self._ocr_crop(img_rgb, (0.16, 0.78, 0.84, 0.99), max_width=960)
+
+        res.raw_texts = [t for t, _, _ in center_hits + trait_hits + shop_hits]
+        res.detected_augments, res.detected_items = self._match_augments_and_items(
+            center_hits, shop_hits, ds, rating_engine, current_comp
+        )
+
+        # 3. Match Active Traits on Left Sidebar (CN + EN)
+        seen_tr: Set[str] = set()
+        for txt, _, _ in trait_hits:
+            ct = _clean_ocr_text(txt)
+            for tr, target in self._trait_pairs:
+                if tr.api_name in seen_tr:
+                    continue
+                if target in ct:
+                    res.detected_traits.append(tr)
+                    seen_tr.add(tr.api_name)
+                    break
+
+        # 4. Match Champions in Shop (CN + EN)
+        seen_ch: Set[str] = set()
+        for txt, _, _ in shop_hits:
+            ct = _clean_ocr_text(txt)
+            if len(ct) < 1:
+                continue
+            for ch, target in self._champ_pairs:
+                if ch.api_name in seen_ch:
+                    continue
+                if (len(target) == 1 and ct == target) or (len(target) >= 2 and target in ct):
+                    res.detected_champions.append(ch)
+                    seen_ch.add(ch.api_name)
+                    break
+
+        # 5. Compute recommended comps from EVERYTHING detected!
+        res.recommended_comps = rating_engine.recommend_comps(
+            res.detected_augments,
+            res.detected_items,
+            res.detected_traits,
+            res.detected_champions,
+        )
+        return res
