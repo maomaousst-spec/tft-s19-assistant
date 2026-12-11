@@ -1,5 +1,14 @@
 # Changelog / 更新日志
 
+## v1.1.0 (2026-12-11)
+
+- Fixed false-positive floating Augment/Artifact badges via triple guard: strict horizontal multi-card alignment validation (rejects personal left / enemy right vertical Augment drawers and tooltips), automatic pause while any popup dialog is open, and real-time black-out masking of our own overlay panels before OCR.
+- Upgraded Bottom-Left Recommended Augments from icon-only squares to legible 2x3 icon + tier + name chips, and filtered out unrelated trait-locked or hero-exclusive augments across all comps (0 leaks verified across 64 comps).
+- Fixed Bottom-Left initial startup vertical offset (`sizeHint` post-layout reflow + safe bottom clearance so it never opens clipped at the bottom edge).
+- Added a large (~74% screen) deduplicated Comp & Augment Tier Board (`🏆 阵容/海克斯大榜`) with entry preconditions (`前置条件`), concise guides, a dedicated Sleeper & Hero-Augment tab (Kennen SS hero aug, Nasus Archangel/Titan/Artifact tank-carry, 7-Spark `夜空正被点亮`, Sona+Mel cap, Guard Jax/Renata, Renekton/Sett), and one-click comp selection / Team Planner code copy.
+- Fixed 7-Ionic Spark (`离子火花·金克丝&格温`) aggregate 10-unit bloat down to the exact 9-unit / 7-Spark board.
+- Added free live scaling (`− / 100% / +` buttons and draggable bottom-right `◢` resize grip) for the Top-Left hub, persisted in settings.
+
 ## v1.0.0 (2026-12-11)
 
 - Read-only Windows overlay supporting S19 fullscreen and windowed clients (`WS_EX_TOPMOST | WS_EX_NOACTIVATE`), with no memory reading, DLL injection, or input automation.

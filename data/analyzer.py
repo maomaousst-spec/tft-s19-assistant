@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -919,6 +919,49 @@ class ScreenOCRAnalyzer:
             det_items.append(it)
         return det_augs, det_items
 
+    @staticmethod
+    def _filter_horizontal_choice_row(
+        items: List[Any],
+        x_min: float,
+        x_max: float,
+        y_min: float,
+        y_max: float,
+        max_y_spread: float,
+        min_x_gap: float,
+        center_span_lo: float,
+        center_span_hi: float,
+        max_cards: int,
+    ) -> List[Any]:
+        """Keep ONLY horizontally aligned choice-modal cards (rejects left/right vertical Augment drawers & tooltips)."""
+        cands = []
+        for it in items:
+            anc = getattr(it, "screen_anchor_norm", None)
+            if not anc:
+                continue
+            cx, ty = float(anc[0]), float(anc[1])
+            if x_min <= cx <= x_max and y_min <= ty <= y_max:
+                cands.append((cx, ty, it))
+        if len(cands) < 2:
+            return []
+
+        best_cluster: List[Tuple[float, float, Any]] = []
+        for _, ref_y, _ in cands:
+            row = [c for c in cands if abs(c[1] - ref_y) <= max_y_spread]
+            row.sort(key=lambda c: c[0])
+            # Deduplicate horizontally close hits (must occupy distinct choice card columns!)
+            dedup: List[Tuple[float, float, Any]] = []
+            for c in row:
+                if not dedup or (c[0] - dedup[-1][0]) >= min_x_gap:
+                    dedup.append(c)
+            if len(dedup) < 2:
+                continue
+            # Must span near the horizontal center of the screen (blocks left-only & right-only side drawers!)
+            if dedup[0][0] > center_span_lo or dedup[-1][0] < center_span_hi:
+                continue
+            if len(dedup) > len(best_cluster):
+                best_cluster = dedup
+        return [c[2] for c in best_cluster[:max_cards]]
+
     def detect_choices_fast(
         self,
         full_img_rgb: np.ndarray,
@@ -926,10 +969,10 @@ class ScreenOCRAnalyzer:
         rating_engine: S19RatingEngine,
         current_comp: Optional[TeamComp] = None,
     ) -> ScreenAnalysisResult:
-        """Fast, aspect-ratio-preserving auto-detector for Augment (mid) & Anvil (bottom) screens.
+        """Fast, strict-geometry auto-detector for Augment (mid 3-card row) & Anvil (bottom 4-card row).
 
-        Uses wide safe bands with true aspect ratio (never squashes text) and skips Anvil OCR
-        immediately whenever >=2 Augments are already detected!
+        Enforces horizontal card-row alignment & centered span so vertical left/right Augment drawers,
+        hover tooltips, and our own overlay text NEVER trigger false floating badges.
         """
         res = ScreenAnalysisResult()
         if self._ensure_ocr() is None:
@@ -937,17 +980,40 @@ class ScreenOCRAnalyzer:
 
         # Pass 1: Wide safe Augment band (0.12..0.88, 0.30..0.60) preserving true aspect ratio!
         aug_hits = self._ocr_crop(full_img_rgb, AUG_STRIP_NORM, max_width=960)
-        det_augs, det_items_mid = self._match_augments_and_items(aug_hits, [], ds, rating_engine, current_comp)
-        if len(det_augs) >= 2:
-            res.detected_augments = det_augs
+        det_augs, _ = self._match_augments_and_items(aug_hits, [], ds, rating_engine, current_comp)
+        valid_augs = self._filter_horizontal_choice_row(
+            det_augs,
+            x_min=0.16,
+            x_max=0.84,
+            y_min=0.35,
+            y_max=0.60,
+            max_y_spread=0.055,
+            min_x_gap=0.135,
+            center_span_lo=0.56,
+            center_span_hi=0.44,
+            max_cards=3,
+        )
+        if len(valid_augs) >= 2:
+            res.detected_augments = valid_augs
             return res
 
-        # Pass 2: Only scan bottom Artifact/Radiant Anvil band if Augment screen wasn't active!
+        # Pass 2: Bottom 4-choice Artifact/Radiant Anvil bar ONLY (never mid-screen tooltips or far bottom-left!)
         anvil_hits = self._ocr_crop(full_img_rgb, ANVIL_STRIP_NORM, max_width=1024)
         _, det_items = self._match_augments_and_items([], anvil_hits, ds, rating_engine, current_comp)
-        all_items = det_items if len(det_items) >= len(det_items_mid) else det_items_mid
-        if len(all_items) >= 2:
-            res.detected_items = all_items
+        valid_items = self._filter_horizontal_choice_row(
+            det_items,
+            x_min=0.22,
+            x_max=0.78,
+            y_min=0.78,
+            y_max=0.97,
+            max_y_spread=0.055,
+            min_x_gap=0.09,
+            center_span_lo=0.58,
+            center_span_hi=0.42,
+            max_cards=4,
+        )
+        if len(valid_items) >= 2:
+            res.detected_items = valid_items
         return res
 
     def analyze_image(

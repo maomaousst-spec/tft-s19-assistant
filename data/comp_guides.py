@@ -359,13 +359,32 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
             seen_names.add(a.name)
             unique_augs.append(a)
 
-    # Keep valid existing official / sheet recommended augments first (deduplicating "+" variants)
+    # Helper to strip trailing + / Roman numerals (I/II/III) so "珠光莲花 I" and "珠光莲花 II" don't duplicate
+    import re as _re
+    def _norm_aug_base(name: str) -> str:
+        s = _re.sub(r"[\s\+]+$", "", name or "")
+        s = _re.sub(r"\s*(?:III|II|I|3|2|1)$", "", s).strip()
+        return s
+
+    comp_unit_names = {
+        ds.champions[m.champion_api].display_name
+        for m in comp.members
+        if m.champion_api in ds.champions
+    }
+    is_hero_aug_comp = "强化专属" in comp.name
+
+    # Keep valid existing official / sheet recommended augments first (deduplicating "+" / tier variants)
     picked: List[str] = []
     picked_names = set()
     for raw_k in list(comp.augments_recomm):
         a = aug_by_key.get(raw_k)
-        base_nm = a.name.rstrip("+").strip() if a else ""
-        if a and base_nm not in picked_names:
+        if not a:
+            continue
+        # Never carry unrelated hero-exclusive augments onto a standard comp
+        if "你最强大的那个【" in (a.description or "") and not is_hero_aug_comp:
+            continue
+        base_nm = _norm_aug_base(a.name)
+        if base_nm not in picked_names:
             picked.append(a.api_name)
             picked_names.add(base_nm)
 
@@ -396,22 +415,43 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
     fast95_kws = ("经验", "升级", "金币", "利息", "贷款", "人口", "5费", "连胜", "等级")
     combat_kws = ("装备", "锻造器", "神器", "光明", "暴击", "法术强度", "攻击力", "攻速", "护盾", "治疗", "全能吸血", "增伤")
 
+    all_trait_names = {tr.name for tr in ds.traits.values() if tr.name and len(tr.name) >= 2}
+    comp_active_traits = {tn for tn, cnt in trait_cnt.items() if cnt >= 2}
+
     scored: List[Tuple[float, str, str]] = []
     for a in unique_augs:
-        base_nm = a.name.rstrip("+").strip()
+        base_nm = _norm_aug_base(a.name)
         if base_nm in picked_names:
+            continue
+        desc = a.description or ""
+        # Block Hero-Exclusive Augments from leaking into unrelated comps!
+        if "你最强大的那个【" in desc:
+            if not is_hero_aug_comp:
+                continue
+            m_hero = _re.search(r"你最强大的那个【([^】]+)】", desc)
+            if m_hero and m_hero.group(1) not in comp_unit_names:
+                continue
+        # Block Trait-Locked Augments (e.g. 千刀万剐【迅击鼓手】 / 刷新.exe【高能流行】) from leaking into unrelated comps!
+        bracket_traits = {m.group(1) for m in _re.finditer(r"【([^】]+)】", desc) if m.group(1) in all_trait_names}
+        for tn in all_trait_names:
+            if tn in a.name:
+                bracket_traits.add(tn)
+        if bracket_traits and not (bracket_traits & comp_active_traits):
             continue
         st = _lookup_live_aug(a, live_stats)
         # Skip weak/trap augments when live stats exist
         if st and st.samples >= 30 and st.avg_placement >= 4.55:
             continue
 
-        text = f"{a.name} {a.description}"
+        text = f"{a.name} {desc}"
         sc = 0.0
         # 1. Strongest signal: trait emblem / trait-specific augment matching comp's core traits!
         trait_hit = False
         for rank_i, tn in enumerate(top_traits):
             if len(tn) >= 2 and (f"【{tn}】" in text or tn in a.name):
+                # Require trait to be a real vertical (>=3 units) or emblem match
+                if trait_cnt[tn] < 3 and not any(k in a.name for k in ("之徽", "之冕", "之魂", "纹章")):
+                    continue
                 sc += 26.0 - rank_i * 4.0
                 if any(k in a.name for k in ("之徽", "之冕", "之魂", "纹章")):
                     sc += 6.0
@@ -438,7 +478,6 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
             elif st.tier == "S":
                 sc += 4.0
         else:
-            # Penalize unrated augments so data-backed picks come first
             sc -= 5.0
 
         scored.append((sc, a.api_name, base_nm))
@@ -452,4 +491,113 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
             picked_names.add(base_nm)
 
     comp.augments_recomm = picked[:6]
+
+
+# Curated S19 entry preconditions (前置条件) & sleeper/niche strong plays for the big Tier Board!
+_PRECONDITION_RULES: List[Tuple[Tuple[str, ...], str]] = [
+    (("凯南强化专属",), "必拿凯南专属海克斯「他是电 他是光」（高分段 SS 级，前四率 68.5% / 吃鸡 28.4%！），配法爆/正义/夜刃冷门暴打全员。"),
+    (("鳄鱼强化专属",), "拿到雷克顿英雄专属「救生员值班中」+ 物理战士装（饮血/血手/正义/无尽）且开局海之歌来牌顺再玩。"),
+    (("瑟提强化专属",), "拿到瑟提英雄专属「爆梗重拳」+ 泰坦/饮血/血手再冲，适合冷门偷分。"),
+    (("奥拉夫强化专属",), "拿到奥拉夫英雄专属「狂斧渐强音」+ 物理攻速装（羊刀/无尽/轻语）再玩，无专属不强玩。"),
+    (("安妮强化专属",), "拿到安妮专属「举高点，提伯斯！我看不到舞台」+ 青龙刀/法爆/肉装再玩，必须尽早开 7 离子吃经济。"),
+    (("伊莉丝强化专属",), "拿到伊莉丝专属「齿痕」+ 法爆/正义，3-1 四人口赌出三星蜘蛛再转 7 离子。"),
+    (("莉莉娅强化专属",), "拿到莉莉娅专属「我又蹦又唱」+ 法强续航装再玩，冷门趣味体系。"),
+    (("非主流强化专属",), "拿到非主流相关专属/纹章且前期连胜血量高再冲 5 非主流。"),
+    (("爵士乐强化专属",), "拿到爵士乐专属/经济海克斯且中后期能平稳上 9 解锁史密奇再玩。"),
+    (("五杀", "凯尔"), "强烈建议有「五杀乐队纹章」（金铲铲+锁子甲）或开局羊刀 + 早期高血量/来牌多再冲 7 五杀，没转职容易 8 级卡人口。"),
+    (("舞者", "佛耶戈"), "开局直接发佛耶戈/2星舞者走连胜 + 物理近战装（饮血/泰坦/血手/正义）合适再玩，无装备硬玩易断连胜。"),
+    (("古典乐", "烬"), "装备偏物理攻速（无尽/轻语/羊刀）或前期古典乐来牌顺即可硬玩；若拿到「大天使+泰坦 / 探索者护臂 / 飞升护符」可养 3★ 狗头（内瑟斯）当副C战神（前四 59%~67%）！"),
+    (("主宰", "薇恩", "花射薇恩"), "开局反曲弓/大剑多（羊刀必备）+ 前期嫖到 VN/派克，且场内同行 <= 1 家时优先冲，烂分极稳。"),
+    (("高能流行", "萨勒芬妮", "吉格斯"), "开局发萨勒芬妮/高能流行牌，或 2-1 拿到经济/D牌类海克斯 + 法爆/青龙刀/羊刀合适再玩，吃鸡率高达 18.6%。"),
+    (("编舞", "阿狸", "盖伦阿狸"), "法装开局（法爆/青龙刀/纳什）+ 2-1/3阶段能凑 4 个不同心之钢或天才弈子解锁拉露恩时首选，上 9 补奈德丽质变。"),
+    (("护卫", "贾克斯", "烈娜塔"), "前期护卫牌胡（贾克斯/烈娜塔来牌多）+ 肉装（板甲/狂徒）配法强装（蓝霸符/法爆/青龙刀）合适时优先玩，成型吃鸡率 16%。"),
+    (("合奏", "娑娜"), "大成上限 95（前四 71% / 吃鸡 42%）：需前期极致连胜或双经济海克斯速上 9/10 解锁高费合奏核心，切忌低血量强冲。"),
+    (("爵士", "金克丝", "PDD"), "前期装备够早（凑齐 3 件装尽快 7 级解锁金克丝）+ 血量经济健康能上 9 解锁史密奇时强度极高。"),
+    (("离子火花",), "强烈建议拿到 S 级专属海克斯「夜空正被点亮」（前四 63.3%）或离子火花转职，且早期有金克丝/安妮装备再开 7 离子；无专属时容易烂分。"),
+    (("奇亚娜", "伊芙琳"), "开局发 K/DA / 非主流物理刺客装（无尽/饮血/夜刃）且前期血量健康、能快速解锁奇亚娜时优先玩。"),
+    (("天才", "大龙", "玛尔扎哈"), "法装开局（蓝霸符/鬼书/法爆）+ 中期凑齐 5 天才解锁纳什男爵，适合前期稳血运营局。"),
+    (("海之歌", "艾希", "男枪", "塔莉垭"), "前期海之歌牌多 + 有物理攻速装（羊刀/轻语/海妖）或「海之歌转职」冲 7 海之歌时再玩，吃分稳定。"),
+    (("德莱文", "卡莎"), "开局物理暴击/攻速装多（无尽/羊刀/轻语）+ 德莱文/卡莎来牌顺时可玩，节奏偏快。"),
+    (("泽丽", "迅击", "爵士95"), "大后期九五阵容：需要经济/经验海克斯或高连胜血量速 8/9，且提前切右下「解锁95」备好 9 羁绊解锁史密奇。"),
+    (("心之钢", "厄斐琉斯"), "开局直接来 3 心之钢吃层数收菜，或拿到心之钢转职冲 7 心之钢时再玩，纯赌运营收菜节奏。"),
+    (("国风", "霞"), "需要经济海克斯或前期国风/经纪人胡牌，且物理攻速装（无尽/轻语/羊刀）合适再上 9 成型。"),
+    (("KDA妮蔻", "妮蔻"), "当前版本大盘强度偏弱（前四 45.8%），仅在天胡妮蔻 + 萨勒芬妮 + K/DA 转职时考虑，不建议强行硬玩。"),
+    (("亚索",), "前期发亚索/真实伤害连胜 + 近战物理装（饮血/无尽/夜刃）合适时玩，当前版本偏冷门。"),
+    (("摇滚恶魔",), "前期摇滚恶魔牌顺且尽早叠起炼狱偶像层数时再玩，没同行可赌三星。"),
+]
+
+
+def get_comp_precondition(comp: TeamComp, ds: SeasonDataset, live_stats: Optional[LiveMetaStats] = None) -> str:
+    """Return concrete S19 entry precondition (前置条件) for any comp."""
+    if comp.opening_note and len(comp.opening_note.strip()) >= 8 and not any(
+        b in comp.opening_note for b in ("基于外服", "来源：表格导入")
+    ):
+        return comp.opening_note.strip()
+    nm = comp.name
+    unit_names = {
+        ds.champions[m.champion_api].display_name
+        for m in comp.members
+        if m.champion_api in ds.champions
+    }
+    hay = nm + " " + " ".join(unit_names)
+    for kws, note in _PRECONDITION_RULES:
+        if any(k in nm for k in kws) or (len(kws) >= 2 and all(k in hay for k in kws[:2])):
+            return note
+    # Smart fallback from carry cost & items
+    carries = [ds.champions[m.champion_api].display_name for m in comp.members if (m.is_carry or m.items) and m.champion_api in ds.champions]
+    c_str = "/".join(carries[:2]) if carries else "主C"
+    return f"前期装备契合 {c_str} 且体系牌来得顺、无多余同行时优先选择。"
+
+
+# Highlighted Sleeper / Niche Strong S19 Plays (冷门强势 / 专属强化 / 神器神装组合)
+SLEEPER_SPOTLIGHTS: List[Dict[str, str]] = [
+    {
+        "tag": "SS 专属",
+        "title": "凯南英雄专属 ·「他是电 他是光」",
+        "stats": "实测均排 3.42 · 前四 68.5% · 吃鸡 28.4%",
+        "precondition": "2-1 刷到海克斯「他是电 他是光」无脑拿！凯南变身真伤刺客，每击杀永久加真伤。",
+        "guide": "核心装备：珠光护手 + 正义之手 + 夜之锋刃/饮血；6人口慢D三星凯南，搭 6护卫 / 3真实伤害，冷门统治级吃鸡。",
+        "search_comp": "凯南强化专属",
+    },
+    {
+        "tag": "神器战神",
+        "title": "狗头（内瑟斯）· 大天使/泰坦/探索者护臂/飞升护符",
+        "stats": "大天使前四 59.0%(4558场) · 探索者护臂 66.7% · 飞升护符 65.7%",
+        "precondition": "玩古典乐/主宰时前期狗头来牌多，或开局锻造器拿到「探索者的护臂 / 飞升护符 / 光明大天使」直接养狗头！",
+        "guide": "核心装备：大天使之杖 + 泰坦的坚决 + 狂徒/探索者护臂/飞升护符；单顶前排越打越肉还能一敲秒后排，极度克制爆发不足的阵容。",
+        "search_comp": "古典乐",
+    },
+    {
+        "tag": "S 羁绊专属",
+        "title": "7 离子火花 ·「夜空正被点亮」专属体系",
+        "stats": "专属海克斯均排 3.83 · 前四 63.3% · 吃鸡 15.2%",
+        "precondition": "刷到海克斯「夜空正被点亮」（每3秒按离子数量百分比炸高血敌军）或有离子火花转职再冲 7 离子，没专属慎硬玩！",
+        "guide": "9人口精确 7 离子（格温/金克丝/希瓦娜/阿萝拉/提伯斯/安妮/伊莉丝）+ 厄运小姐(2制作人) + 蕾欧娜(2护卫)，尽早凑3件装解锁金克丝与250应援解锁格温。",
+        "search_comp": "离子火花",
+    },
+    {
+        "tag": "大成天花板",
+        "title": "合奏·娑娜 & 梅尔（极限九五上限）",
+        "stats": "均排 3.07 · 前四 71.0% · 吃鸡 41.9% · 出场 1.3%",
+        "precondition": "连胜高血量 + 双经济/经验海克斯速冲 9/10 级再转，低血量千万别硬追！",
+        "guide": "8级稳血存钱上 9 换高费合奏/五费卡，娑娜与梅尔双核拉满法强与启动装（青龙刀/鬼书/虚空杖），成型几乎无天敌。",
+        "search_comp": "合奏",
+    },
+    {
+        "tag": "冷门吃鸡",
+        "title": "护卫贾克斯 / 烈娜塔（6护卫低同行）",
+        "stats": "均排 4.32 · 前四 53.1% · 吃鸡 16.0% · 出场 4.5%",
+        "precondition": "前期护卫体系牌顺 + 肉装（板甲/狂徒）与法装（蓝霸符/青龙刀/法爆）齐备，同行远少于烬和VN！",
+        "guide": "6护卫超高护盾抗伤，后排萨勒芬妮/烈娜塔持续打输出，中后期容错极高，极易偷鸡。",
+        "search_comp": "护卫",
+    },
+    {
+        "tag": "专属偷分",
+        "title": "鳄鱼专属「救生员值班中」& 瑟提专属「爆梗重拳」",
+        "stats": "瑟提专属前四 46.7% · 鳄鱼专属 37.0%（仅天胡装备可拿）",
+        "precondition": "仅在 2-1 手里已有对口近战装（饮血/血手/正义/泰坦）且海之歌/古典乐胡牌时再选，装备不对千万别硬拿！",
+        "guide": "6人口小D二星锁血再追三星主C，鳄鱼搭 7海之歌 + 艾希副C，瑟提搭 4主唱 4古典乐，无同行才能稳吃分。",
+        "search_comp": "鳄鱼强化专属",
+    },
+]
 

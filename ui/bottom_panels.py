@@ -7,10 +7,11 @@ import math
 from collections import Counter
 from typing import Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -1197,24 +1198,26 @@ class BottomLeftWindow(_DraggableOverlayBase):
         if aug_objs:
             aug_bar = QFrame()
             aug_bar.setStyleSheet(
-                "QFrame { background: rgba(16, 26, 36, 190); border: 1px solid rgba(138, 109, 53, 130); border-radius: 4px; }"
+                "QFrame { background: rgba(16, 26, 36, 195); border: 1px solid rgba(138, 109, 53, 135); border-radius: 5px; }"
             )
-            al = QHBoxLayout(aug_bar)
-            al.setContentsMargins(6, 3, 6, 3)
-            al.setSpacing(5)
-            albl = QLabel("Augs:" if is_en() else "推荐海克斯:")
-            albl.setToolTip(
-                "Recommended Augments for this comp (auto-highlighted with 🔥 when they appear!)"
-                if is_en() else
-                "当前阵容高适配海克斯（对局选海克斯时出现会自动打上「🔥阵容推荐」金标！）"
-            )
+            av = QVBoxLayout(aug_bar)
+            av.setContentsMargins(6, 4, 6, 4)
+            av.setSpacing(4)
+
+            albl = QLabel("Recommended Augments (auto 🔥 on select):" if is_en() else "推荐海克斯（选牌出现自动亮🔥金标）")
             albl.setStyleSheet("color: #FFE082; font-size: 10px; font-weight: 700; border: none; background: transparent;")
-            al.addWidget(albl)
-            s_aug = max(18, int(round(21 * s)))
-            for a in aug_objs[:6]:
+            av.addWidget(albl)
+
+            agrid = QGridLayout()
+            agrid.setContentsMargins(0, 0, 0, 0)
+            agrid.setHorizontalSpacing(5)
+            agrid.setVerticalSpacing(4)
+
+            s_aug = max(18, int(round(20 * s)))
+            for idx_a, a in enumerate(aug_objs[:6]):
                 ast = live_stats.augments_by_name.get(a.name) if live_stats else None
-                tier_tag = ast.tier if (ast and ast.samples >= 20 and ast.tier in ("SS", "S")) else ""
-                bd_col = "#FFD659" if tier_tag in ("SS", "S") else ("#C38FFF" if a.tier == 3 else "#7AA6C9")
+                tier_tag = ast.tier if (ast and ast.samples >= 20 and ast.tier in ("SS", "S", "A")) else ""
+                bd_col = "#FFD659" if tier_tag in ("SS", "S") else ("#C38FFF" if a.tier == 3 else "#4E6882")
                 st_txt = (
                     (f"\nTop4 {ast.top4_rate:.0f}% · Win {ast.win_rate:.0f}% · Avg {ast.avg_placement:.2f} ({ast.samples:,})"
                      if is_en() else
@@ -1222,17 +1225,36 @@ class BottomLeftWindow(_DraggableOverlayBase):
                     if (ast and ast.samples >= 15) else ""
                 )
                 atip = f"🔥 {'[Comp BIS Augment] ' if is_en() else '【当前阵容推荐海克斯】'}{a.label()}{st_txt}\n{a.description}"
-                al.addWidget(
-                    ItemIconWidget(
-                        a.image_url,
-                        self.img_cache,
-                        s_aug,
-                        bd_col,
-                        atip,
-                        badge_text=tier_tag,
-                    )
+
+                chip = QFrame()
+                chip.setToolTip(atip)
+                chip.setStyleSheet(
+                    f"QFrame {{ background: rgba(24, 38, 52, 225); border: 1px solid {bd_col}; border-radius: 4px; }}"
                 )
-            al.addStretch()
+                cl = QHBoxLayout(chip)
+                cl.setContentsMargins(4, 2, 5, 2)
+                cl.setSpacing(4)
+                cl.addWidget(ItemIconWidget(a.image_url, self.img_cache, s_aug, bd_col, atip))
+                if tier_tag in ("SS", "S"):
+                    tl = QLabel(tier_tag)
+                    tl.setStyleSheet(
+                        f"color: {'#FF8080' if tier_tag == 'SS' else '#FFD659'}; font-size: 9px; font-weight: 900; "
+                        "border: none; background: transparent;"
+                    )
+                    cl.addWidget(tl)
+                short_nm = a.label()
+                if len(short_nm) > 9 and not is_en():
+                    short_nm = short_nm[:8] + "…"
+                elif len(short_nm) > 15 and is_en():
+                    short_nm = short_nm[:14] + "…"
+                nl = QLabel(short_nm)
+                nl.setStyleSheet(
+                    "color: #F4EFE4; font-size: 10px; font-weight: 700; border: none; background: transparent;"
+                )
+                cl.addWidget(nl, 1)
+                agrid.addWidget(chip, idx_a // 3, idx_a % 3)
+
+            av.addLayout(agrid)
             self.items_col.addWidget(aug_bar)
 
         # --- Right: Live Active Traits ---
@@ -1276,10 +1298,27 @@ class BottomLeftWindow(_DraggableOverlayBase):
 
         self.traits_col.addStretch()
         self.items_col.addStretch()
+        self.items_col.activate()
+        self.traits_col.activate()
         self.main_row.activate()
+        if self.card.layout():
+            self.card.layout().activate()
+        if self.layout():
+            self.layout().activate()
+        self.card.adjustSize()
         self.resize(self.sizeHint())
         self.adjustSize()
         self.layout_changed.emit()
+        QTimer.singleShot(0, self._emit_post_layout)
+
+    def _emit_post_layout(self) -> None:
+        self.card.adjustSize()
+        self.adjustSize()
+        self.layout_changed.emit()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._emit_post_layout)
 
     def hideEvent(self, event) -> None:
         self.champ_tooltip.hide()

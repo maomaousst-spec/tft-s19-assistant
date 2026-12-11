@@ -476,7 +476,7 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
         else:
             tier = tier_map.get(raw_tier, "C")
 
-        # Resolve units & sort by carry priority + frequency
+        # Resolve units & trim low-frequency (<0.42) 10th-slot aggregate bloat (e.g. 8th 离子火花 拉克丝 0.35 on 7-Spark!)
         raw_units = row.get("units") or []
         unit_apis: List[Tuple[str, Dict[str, Any]]] = []
         seen_u = set()
@@ -492,6 +492,18 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
 
         if len(unit_apis) < 5:
             continue
+
+        # Sort by frequency (main carries first) and cap at realistic 9-unit final board when tail units are low-freq noise
+        if len(unit_apis) >= 10:
+            unit_apis.sort(
+                key=lambda x: (1 if x[1].get("is_mc") else 0, float(x[1].get("freq") or 0.5)),
+                reverse=True,
+            )
+            trimmed = [x for x in unit_apis if x[1].get("is_mc") or float(x[1].get("freq") or 1.0) >= 0.40]
+            if len(trimmed) >= 8:
+                unit_apis = trimmed[:9]
+            else:
+                unit_apis = unit_apis[:9]
 
         # Inherit pro positioning, pets & early game from closest official curated comp when available
         matched_off = _find_matching_official_comp([a for a, _ in unit_apis], ds)

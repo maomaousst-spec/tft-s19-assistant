@@ -46,6 +46,7 @@ from ui.dialogs import (
     TempChampionDialog,
 )
 from ui.theme import HEXTECH_QSS
+from ui.tier_board import TierBoardDialog
 from ui.top_left import TopLeftHubWindow
 from ui.widgets import MiniTogglePill, ToastOverlay
 
@@ -256,6 +257,7 @@ class TFTAssistantController(QObject):
         self._emblem_dlg: Optional[EmblemChartDialog] = None
         self._equip_dlg: Optional[EquipSearchDialog] = None
         self._tier_dlg: Optional[MetaTierDialog] = None
+        self._tier_board_dlg: Optional[TierBoardDialog] = None
         self._settings_dlg: Optional[SettingsDialog] = None
 
         # Corner windows (independent frameless windows -> game center stays 100% natively clickable!)
@@ -322,6 +324,8 @@ class TFTAssistantController(QObject):
         self.win_tl.hide_all_requested.connect(self.toggle_all_ui)
         self.win_tl.analyze_screen_requested.connect(self.trigger_screen_analysis)
         self.win_tl.open_meta_tier_requested.connect(self.open_meta_tier_dialog)
+        self.win_tl.open_tier_board_requested.connect(self.open_tier_board_dialog)
+        self.win_tl.scale_changed.connect(self._on_tl_scale_changed)
         self.win_tl.quit_requested.connect(self.quit_app)
         self.win_choice.comp_selected.connect(self.select_comp)
         self.pill_tl.clicked.connect(self.toggle_all_ui)
@@ -468,6 +472,7 @@ class TFTAssistantController(QObject):
             self.win_tl.show()
             self.win_bl.setVisible(bool(self.settings.get("show_bottom_left", True)))
             self.win_br.setVisible(bool(self.settings.get("show_bottom_right", True)))
+        QTimer.singleShot(30, self._reposition_windows)
         self._reposition_windows()
 
     def select_comp(self, comp_id: str) -> None:
@@ -745,6 +750,84 @@ class TFTAssistantController(QObject):
                 2600,
             )
 
+    def _has_blocking_dialog_open(self) -> bool:
+        """Pause background auto-choice OCR whenever any of our own info/search dialogs are open."""
+        for dlg in (
+            self._equip_dlg,
+            self._tier_dlg,
+            self._tier_board_dlg,
+            self._emblem_dlg,
+            self._settings_dlg,
+            self._temp_dlg,
+            self._sponsor_dlg,
+            self._guide_dlg,
+            self.win_choice,
+        ):
+            if dlg is not None and dlg.isVisible():
+                return True
+        return False
+
+    def _mask_self_overlays(self, arr: np.ndarray, game_rect: QRect, dpr: float) -> None:
+        """Paint our own overlay windows black on the captured frame so our UI text NEVER triggers OCR."""
+        qh, qw = arr.shape[:2]
+        for w in (self.win_tl, self.win_bl, self.win_br, self.pill_tl, self.win_choice):
+            if w is None or not w.isVisible():
+                continue
+            g = w.frameGeometry()
+            x0 = max(0, int((g.left() - game_rect.left()) * dpr) - 4)
+            y0 = max(0, int((g.top() - game_rect.top()) * dpr) - 4)
+            x1 = min(qw, int((g.right() - game_rect.left()) * dpr) + 4)
+            y1 = min(qh, int((g.bottom() - game_rect.top()) * dpr) + 4)
+            if x1 > x0 and y1 > y0:
+                arr[y0:y1, x0:x1] = 0
+
+    def open_tier_board_dialog(self, initial_tab: int = 0) -> None:
+        if not self.ds:
+            return
+        if self._tier_board_dlg is not None and self._tier_board_dlg.isVisible():
+            self._tier_board_dlg.tabs.setCurrentIndex(initial_tab)
+            self._tier_board_dlg.raise_()
+            self._tier_board_dlg.activateWindow()
+            return
+        dlg = TierBoardDialog(
+            self.ds,
+            self.all_comps,
+            self.img_cache,
+            live_stats=self.live_stats,
+            anchor_rect=self._anchor_rect,
+            initial_tab=initial_tab,
+        )
+        dlg.comp_selected.connect(self.select_comp)
+        dlg.copy_code_requested.connect(self._copy_comp_code_by_id)
+        self._tier_board_dlg = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _copy_comp_code_by_id(self, comp_id: str) -> None:
+        if not self.ds:
+            return
+        comp = next((c for c in self.all_comps if c.comp_id == comp_id), None)
+        if not comp:
+            return
+        apis = [m.champion_api for m in comp.members if m.champion_api in self.ds.champions]
+        code = encode_team_planner_code(apis, self.ds)
+        QApplication.clipboard().setText(code)
+        self.toast.show_message(f"已复制「{comp.name}」官方小队码，进游戏 Ctrl+V 粘贴", self._anchor_rect, 2200)
+
+    def _on_tl_scale_changed(self, scale: float) -> None:
+        if scale <= 0.0:
+            self.settings["tl_custom_scale"] = None
+            self.storage.save_settings(self.settings)
+            self.win_tl.apply_scale(self._compute_ui_scale())
+            self.toast.show_message("左上角已恢复自动分辨率缩放", self._anchor_rect, 1500)
+        else:
+            clamped = max(0.68, min(1.45, round(float(scale), 2)))
+            self.settings["tl_custom_scale"] = clamped
+            self.storage.save_settings(self.settings)
+            self.win_tl.apply_scale(clamped)
+        self._reposition_windows()
+
     def _poll_choice_screen(self) -> None:
         """Fast & reliable auto-detector for Augment & Artifact/Radiant choice screens (720p..4K)."""
         if (
@@ -754,6 +837,11 @@ class TFTAssistantController(QObject):
             or self._scanning
             or self._auto_scanning
         ):
+            return
+        # Guard A: Pause auto-floating badges while any of our own popup dialogs are open!
+        if self._has_blocking_dialog_open():
+            if self.choice_badges.is_showing:
+                self.choice_badges.hide_all()
             return
         # Only auto-scan when the game window is actually open (avoids OCRing desktop/browser!)
         game_rect = self._detect_game_rect()
@@ -773,6 +861,10 @@ class TFTAssistantController(QObject):
         qw, qh = qimg.width(), qimg.height()
         bpl = qimg.bytesPerLine()
         arr = np.frombuffer(qimg.constBits(), dtype=np.uint8).reshape((qh, bpl))[:, : qw * 3].reshape((qh, qw, 3)).copy()
+
+        # Guard B: Black out our own overlay windows so our own text/icons can NEVER trigger OCR!
+        dpr = float(scr.devicePixelRatio()) if scr else 1.0
+        self._mask_self_overlays(arr, game_rect, dpr)
 
         # Ultra-fast <1ms frame-diff gate over Augment + Anvil bands: skip OCR completely if static!
         step_y = max(1, qh // 32)
@@ -928,7 +1020,9 @@ class TFTAssistantController(QObject):
         if not force and abs(s - self._current_scale) < 0.03:
             return
         self._current_scale = s
-        self.win_tl.apply_scale(s)
+        tl_custom = self.settings.get("tl_custom_scale")
+        tl_s = float(tl_custom) if isinstance(tl_custom, (int, float)) and 0.65 <= float(tl_custom) <= 1.50 else s
+        self.win_tl.apply_scale(tl_s)
         self.win_bl.apply_scale(s)
         self.win_br.apply_scale(s)
         if self.ds and self.current_comp:
@@ -1070,32 +1164,47 @@ class TFTAssistantController(QObject):
         self.win_br.adjustSize()
         self.pill_tl.adjustSize()
 
+        # Always trust post-layout sizeHint so BottomLeft grows accurately on startup AND shrinks cleanly when folded!
+        bl_hint = self.win_bl.sizeHint()
+        bl_w = bl_hint.width() if bl_hint.width() > 20 else self.win_bl.width()
+        bl_h = bl_hint.height() if bl_hint.height() > 20 else self.win_bl.height()
+        if bl_w != self.win_bl.width() or bl_h != self.win_bl.height():
+            self.win_bl.resize(bl_w, bl_h)
+
+        br_hint = self.win_br.sizeHint()
+        br_w = br_hint.width() if br_hint.width() > 20 else self.win_br.width()
+        br_h = br_hint.height() if br_hint.height() > 20 else self.win_br.height()
+        if br_w != self.win_br.width() or br_h != self.win_br.height():
+            self.win_br.resize(br_w, br_h)
+
         self.win_tl.move(r.left() + pad, r.top() + pad)
         self.pill_tl.move(r.left() + pad, r.top() + pad)
 
+        bl_bottom_margin = 42  # Clean bottom clearance above edge/taskbar so items + recommended augs are 100% visible!
         bl_pos = self.settings.get("bl_custom_pos")
         if isinstance(bl_pos, list) and len(bl_pos) == 2:
             rx, ry = float(bl_pos[0]), float(bl_pos[1])
-            bx = r.left() + int(rx * max(1, r.width() - self.win_bl.width()))
-            by = r.top() + int(ry * max(1, r.height() - self.win_bl.height()))
-            bx = max(r.left(), min(r.right() - self.win_bl.width(), bx))
-            by = max(r.top(), min(r.bottom() - self.win_bl.height(), by))
+            bx = r.left() + int(rx * max(1, r.width() - bl_w))
+            by = r.top() + int(ry * max(1, r.height() - bl_h))
+            bx = max(r.left() + pad, min(r.right() - bl_w - pad, bx))
+            by = max(r.top() + pad, min(r.bottom() - bl_h - 14, by))
             self.win_bl.move(bx, by)
         else:
-            self.win_bl.move(r.left() + pad, r.bottom() - self.win_bl.height() - pad)
+            by_default = max(r.top() + pad, r.bottom() - bl_h - bl_bottom_margin)
+            self.win_bl.move(r.left() + pad, by_default)
 
         br_pos = self.settings.get("br_custom_pos")
         if isinstance(br_pos, list) and len(br_pos) == 2:
             rx, ry = float(br_pos[0]), float(br_pos[1])
-            rx_px = r.left() + int(rx * max(1, r.width() - self.win_br.width()))
-            ry_px = r.top() + int(ry * max(1, r.height() - self.win_br.height()))
-            rx_px = max(r.left(), min(r.right() - self.win_br.width(), rx_px))
-            ry_px = max(r.top(), min(r.bottom() - self.win_br.height(), ry_px))
+            rx_px = r.left() + int(rx * max(1, r.width() - br_w))
+            ry_px = r.top() + int(ry * max(1, r.height() - br_h))
+            rx_px = max(r.left() + pad, min(r.right() - br_w - pad, rx_px))
+            ry_px = max(r.top() + pad, min(r.bottom() - br_h - pad, ry_px))
             self.win_br.move(rx_px, ry_px)
         else:
             self.win_br.move(
-                r.right() - self.win_br.width() - pad,
-                r.bottom() - self.win_br.height() - pad,
+                r.right() - br_w - pad,
+                max(r.top() + pad, r.bottom() - br_h - pad),
             )
         self._assert_topmost()
 

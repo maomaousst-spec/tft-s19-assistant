@@ -20,6 +20,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "opacity": 0.94,
     "ui_scale": 1.0,
     "ui_scale_mode": "auto",  # "auto" | "0.75" | "0.85" | "0.95" | "1.0" | "1.15" | "1.25"
+    "tl_custom_scale": None,  # Optional user drag-resized scale for TopLeft (0.68..1.45)
     "riot_api_key": "",
     "riot_region": "kr",
     "sheet_url": "",

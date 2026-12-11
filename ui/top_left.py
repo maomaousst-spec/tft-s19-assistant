@@ -328,6 +328,8 @@ class TopLeftHubWindow(QWidget):
     hide_all_requested = Signal()
     analyze_screen_requested = Signal()
     open_meta_tier_requested = Signal()
+    open_tier_board_requested = Signal()
+    scale_changed = Signal(float)         # user dragged resize grip or clicked +/- (<=0 means reset auto)
     quit_requested = Signal()
 
     def __init__(self, img_cache: ImageCache, parent: Optional[QWidget] = None) -> None:
@@ -572,6 +574,59 @@ class TopLeftHubWindow(QWidget):
         self.list_scroll.setWidget(self.list_container)
         cp_lay.addWidget(self.list_scroll, 1)
 
+        # Compact bottom bar: 1-click Large Deduplicated Tier Board + Free Zoom/Drag-Resize Grip
+        foot = QHBoxLayout()
+        foot.setContentsMargins(0, 2, 0, 0)
+        foot.setSpacing(4)
+
+        self.btn_tier_board = QPushButton("🏆 阵容/海克斯大榜")
+        self.btn_tier_board.setFixedHeight(21)
+        self.btn_tier_board.setToolTip("打开 3/4 屏去重全阵容一图流排行（含开玩前置条件、冷门强势/专属强化、简明教学与海克斯大榜）")
+        self.btn_tier_board.setStyleSheet(
+            "QPushButton { background: rgba(66, 52, 22, 230); border: 1px solid #D4AE5E; border-radius: 4px; "
+            "color: #FFF0BE; font-size: 10px; font-weight: 800; padding: 0 8px; }"
+            "QPushButton:hover { background: rgba(96, 76, 30, 245); border-color: #FFE494; color: #FFFFFF; }"
+        )
+        self.btn_tier_board.clicked.connect(self.open_tier_board_requested.emit)
+        foot.addWidget(self.btn_tier_board)
+        foot.addStretch()
+
+        btn_zoom_out = QPushButton("−")
+        btn_zoom_out.setFixedSize(20, 20)
+        btn_zoom_out.setToolTip("缩小左上角界面")
+        btn_zoom_out.setStyleSheet("font-size: 12px; font-weight: 800; padding: 0;")
+        btn_zoom_out.clicked.connect(lambda: self._step_scale(-0.08))
+        foot.addWidget(btn_zoom_out)
+
+        self.btn_zoom_reset = QPushButton("100%")
+        self.btn_zoom_reset.setFixedHeight(20)
+        self.btn_zoom_reset.setToolTip("点击恢复自动分辨率缩放；也可拖动右下角 ◢ 自由拉大缩小")
+        self.btn_zoom_reset.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #9BB0C4; font-size: 10px; font-weight: 700; padding: 0 2px; }"
+            "QPushButton:hover { color: #FFE58F; }"
+        )
+        self.btn_zoom_reset.clicked.connect(lambda: self.scale_changed.emit(0.0))
+        foot.addWidget(self.btn_zoom_reset)
+
+        btn_zoom_in = QPushButton("+")
+        btn_zoom_in.setFixedSize(20, 20)
+        btn_zoom_in.setToolTip("放大左上角界面")
+        btn_zoom_in.setStyleSheet("font-size: 12px; font-weight: 800; padding: 0;")
+        btn_zoom_in.clicked.connect(lambda: self._step_scale(0.08))
+        foot.addWidget(btn_zoom_in)
+
+        self._resize_grip = QLabel("◢")
+        self._resize_grip.setFixedSize(16, 18)
+        self._resize_grip.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
+        self._resize_grip.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        self._resize_grip.setToolTip("按住拖动右下角，自由缩放左上角主窗口大小")
+        self._resize_grip.setStyleSheet("color: #C8AA6E; font-size: 12px; border: none; background: transparent;")
+        self._resize_grip.installEventFilter(self)
+        self._grip_drag_start: Optional[Tuple[QPoint, float]] = None
+        foot.addWidget(self._resize_grip)
+
+        cp_lay.addLayout(foot)
+
         body.addWidget(self.comp_panel, 0, Qt.AlignmentFlag.AlignTop)
         root.addWidget(self.body_widget, 0, Qt.AlignmentFlag.AlignLeft)
         self.retranslate_ui()
@@ -585,15 +640,21 @@ class TopLeftHubWindow(QWidget):
         b.setProperty("active", "true" if active else "false")
         return b
 
+    def _step_scale(self, delta: float) -> None:
+        nxt = max(0.68, min(1.45, round(self._ui_scale + delta, 2)))
+        self.apply_scale(nxt)
+        self.scale_changed.emit(nxt)
+
     def apply_scale(self, scale: float) -> None:
-        self._ui_scale = max(0.70, min(1.30, float(scale)))
-        # Keep TopLeft ~25% more compact so 3 comp rows fit cleanly above left trait sidebar!
-        self._tile_size = max(32, min(46, int(round(40 * self._ui_scale))))
-        self.btn_brand.setFixedSize(max(34, int(round(36 * self._ui_scale))), self._tile_size + 14)
-        cp_w = max(336, min(410, int(round(366 * self._ui_scale))))
-        base_h = 228 if (self._recommendations is not None) else 206
-        cp_h = max(188, min(252, int(round(base_h * self._ui_scale))))
+        self._ui_scale = max(0.68, min(1.45, float(scale)))
+        self._tile_size = max(30, min(56, int(round(40 * self._ui_scale))))
+        self.btn_brand.setFixedSize(max(32, int(round(36 * self._ui_scale))), self._tile_size + 14)
+        cp_w = max(296, min(530, int(round(368 * self._ui_scale))))
+        base_h = 248 if (self._recommendations is not None) else 226
+        cp_h = max(178, min(360, int(round(base_h * self._ui_scale))))
         self.comp_panel.setFixedSize(cp_w, cp_h)
+        if hasattr(self, "btn_zoom_reset"):
+            self.btn_zoom_reset.setText(f"{int(round(self._ui_scale * 100))}%")
         if self.ds and self.current_comp:
             self._rebuild_member_strip()
         self.adjustSize()
@@ -782,6 +843,8 @@ class TopLeftHubWindow(QWidget):
         self.btn_fav_filter.setText(t("fav_btn"))
         self.btn_batch_import.setText(t("import_btn"))
         self.btn_exit_rec.setText(t("back_all"))
+        if hasattr(self, "btn_tier_board"):
+            self.btn_tier_board.setText("🏆 Full Tier Board" if is_en() else "🏆 阵容/海克斯大榜")
         src_keys = {
             "全部": "src_all",
             "官方严选": "src_official",
@@ -890,6 +953,24 @@ class TopLeftHubWindow(QWidget):
 
     def eventFilter(self, obj, event) -> bool:
         from PySide6.QtCore import QEvent
+        if obj is getattr(self, "_resize_grip", None):
+            if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._grip_drag_start = (event.globalPosition().toPoint(), self._ui_scale)
+                return True
+            elif event.type() == QEvent.Type.MouseMove and self._grip_drag_start is not None:
+                p0, s0 = self._grip_drag_start
+                cur = event.globalPosition().toPoint()
+                dx = cur.x() - p0.x()
+                dy = cur.y() - p0.y()
+                delta_s = (dx / 368.0 + dy / 226.0) * 0.5
+                nxt = max(0.68, min(1.45, round(s0 + delta_s, 2)))
+                if abs(nxt - self._ui_scale) >= 0.02:
+                    self.apply_scale(nxt)
+                return True
+            elif event.type() == QEvent.Type.MouseButtonRelease and self._grip_drag_start is not None:
+                self._grip_drag_start = None
+                self.scale_changed.emit(self._ui_scale)
+                return True
         if obj is self.search_input:
             if event.type() == QEvent.Type.MouseButtonPress:
                 try:
