@@ -18,7 +18,8 @@ It works strictly through offline screen OCR (RapidOCR) and standard Windows top
 - Auto Augment and Anvil ratings: detects 3-choice Augment screens and bottom 4-choice Artifact/Radiant Anvils in ~0.3-0.6s and floats click-through tier pills above each card.
 - Core items, Artifacts, and Radiants: shows carousel component priority, locked BIS items (`B`), slot-matched replacements, plus top Artifacts (`A`) and Radiant items (`R`) per unit next to live active traits. Searchable item and emblem rankings include Top4%, Win%, and Avg Place for Crafted items, Emblems, Artifacts, and Radiants.
 - Multi-stage boards and 95 unlock helper: 4x7 hex board with `Final`, `Unlock95`, `Lv8`/`Mid`, and `Early` views, including S19 summon positions. For 7-cost Smeech 95 comps, builds a 9-unit board activating 9 non-unique traits. Click `Copy` in the board header to copy the official Team Planner code for the active stage.
-- Compact and draggable: click `S19 ▲` to collapse the left menu so it stays clear of the in-game trait sidebar. Drag the bottom-left and bottom-right panels anywhere (double-click the header to snap back). Scales for 720p, 1080p, 2K, and 4K.
+- Full deduplicated Tier Board: click `Full Tier Board` in the top-left footer to open a 3/4-screen Meta Comp and Augment board with entry preconditions, concise gameplans, sleeper/hero-augment highlights, and one-click comp selection.
+- Compact, draggable, and resizable: click `S19 ▲` to collapse the left menu clear of the in-game trait sidebar, resize the top-left hub freely with `− / +` or its `◢` corner grip, and drag the bottom panels anywhere (double-click headers to snap back). Scales for 720p, 1080p, 2K, and 4K.
 
 <p align="center">
   <img src="./docs/images/unlock95_board.png" width="49%" alt="Lv9 Smeech 9-trait unlock board" />
@@ -29,8 +30,8 @@ It works strictly through offline screen OCR (RapidOCR) and standard Windows top
 
 Grab the latest build from [GitHub Releases](https://github.com/maomaousst-spec/tft-s19-assistant/releases/latest):
 
-- `TFT-S19-Assistant-Setup-v1.0.0.exe`: Windows installer (creates a Desktop shortcut).
-- `TFT-S19-Assistant-Portable-v1.0.0-win64.zip`: Extract and run `TFT_S19_Assistant.exe`.
+- `TFT-S19-Assistant-Setup-v1.1.0.exe`: Windows installer (creates a Desktop shortcut).
+- `TFT-S19-Assistant-Portable-v1.1.0-win64.zip`: Extract and run `TFT_S19_Assistant.exe`.
 
 The binary requests Administrator elevation (UAC) so Windows allows the read-only overlay to stay above DX12 fullscreen mode.
 
