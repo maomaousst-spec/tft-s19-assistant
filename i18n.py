@@ -101,10 +101,12 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "no_items": {"zh": "该阵容暂无推荐装备", "en": "No recommended items"},
 
     # Bottom-right board
-    "br_title": {"zh": "✥ 推荐站位（按住拖动）", "en": "✥ Positioning (Drag)"},
+    "br_title": {"zh": "推荐站位", "en": "Positioning"},
     "board_final": {"zh": "最终", "en": "Final"},
     "board_unlock95": {"zh": "解锁95", "en": "Unlock95"},
     "board_lv8": {"zh": "8级", "en": "Lv8"},
+    "board_lv7": {"zh": "7级", "en": "Lv7"},
+    "board_lv6": {"zh": "6级", "en": "Lv6"},
     "board_mid": {"zh": "中期", "en": "Mid"},
     "board_early": {"zh": "前期", "en": "Early"},
     "copy_stage_code": {"zh": "复制码", "en": "Copy"},

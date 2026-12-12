@@ -790,32 +790,9 @@ def sort_comp_members(members: List[CompMember], ds: SeasonDataset) -> List[Comp
 
 
 def _assign_auto_board_positions(members: List[CompMember], ds: SeasonDataset) -> None:
-    """Place members without explicit coordinates onto cohesive front/back hex slots without collisions."""
-    front_slots = [(1, 4), (1, 5), (1, 3), (1, 6), (1, 2), (2, 5), (2, 4), (2, 3), (1, 7), (1, 1), (2, 6), (2, 2)]
-    back_slots = [(4, 7), (4, 6), (4, 5), (3, 7), (3, 6), (4, 4), (4, 3), (4, 2), (4, 1), (3, 5)]
-    occupied = {(m.row, m.col) for m in members if m.row is not None and m.col is not None}
-
-    def pick_slot(slots):
-        for slot in slots:
-            if slot not in occupied:
-                occupied.add(slot)
-                return slot
-        return (None, None)
-
-    for m in members:
-        if m.row is not None and m.col is not None:
-            continue
-        ch = ds.champions.get(m.champion_api)
-        atk_range = _parse_int(ch.attack_range if ch else 1, 1)
-        if atk_range <= 2:
-            r, c = pick_slot(front_slots)
-            if r is None:
-                r, c = pick_slot(back_slots)
-        else:
-            r, c = pick_slot(back_slots)
-            if r is None:
-                r, c = pick_slot(front_slots)
-        m.row, m.col = r, c
+    """Place members without explicit coordinates onto tactically sound front/back hex slots."""
+    from data.formations import place_board_tactically
+    place_board_tactically(members, ds, exact_coords=None, force_reposition=False)
 
 
 def compute_active_traits(

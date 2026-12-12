@@ -232,7 +232,7 @@ def _solve_smeech_9trait_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[
 
 
 def _build_unlock95_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[CompMember], str]:
-    """Return (unlock_members, unlock_hint) for S19 95 / high-cost unlock comps, or ([], '')."""
+    """Return (unlock_members, unlock_hint) ONLY for true 9-trait Smeech Lv9 unlock comps."""
     apis = [m.champion_api for m in comp.members if m.champion_api in ds.champions]
     if "DA_Smeech19" in apis:
         members, trs = _solve_smeech_9trait_board(ds, comp)
@@ -241,60 +241,7 @@ def _build_unlock95_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[CompM
         else:
             hint = f"🔓 解锁史密奇(9级)：此9人激活 {len(trs)} 个非单人羁绊（{'/'.join(trs[:5])}…），点「复制码」一键贴小队规划器！"
         return members, hint
-
-    # Other 5/7-cost unlockables (Baron Nashor, Sona, Aphelios, LeeSin/Janna, Mordekaiser, Akali, Gwen, Teemo, Taliyah, Vladimir)
-    hi_unlocks = [
-        ds.champions[a] for a in apis
-        if ds.champions[a].is_unlockable and ds.champions[a].cost >= 5
-    ]
-    if not hi_unlocks:
-        return [], ""
-
-    existing_map = {m.champion_api: m for m in comp.members}
-    locked_set = {c.api_name for c in hi_unlocks}
-    keep = [a for a in apis if a not in locked_set]
-    needed_champs: List[str] = []
-    needed_traits: Set[str] = set()
-    cond_parts: List[str] = []
-    for uc in hi_unlocks[:2]:
-        ut = uc.unlock_task
-        if not ut:
-            continue
-        cond_parts.append(f"{uc.label()}: {ut.desc}")
-        for da in ut.dep_champions:
-            if da in ds.champions and da not in needed_champs:
-                needed_champs.append(da)
-        for dt in ut.dep_traits:
-            needed_traits.add(dt)
-
-    board = []
-    for a in needed_champs + keep:
-        if a not in board and a not in locked_set and a in ds.champions:
-            board.append(a)
-    target_sz = min(8, max(7, len(apis) - len(locked_set)))
-    if len(board) < target_sz:
-        # Fill with non-unlockable champions sharing dep_traits or comp traits
-        comp_tids = set(needed_traits)
-        for a in board:
-            comp_tids.update(ds.champions[a].all_trait_ids)
-        cands = [
-            c for c in ds.champions.values()
-            if c.api_name not in board and c.api_name not in locked_set and c.cost <= 4 and not c.is_unlockable
-        ]
-        cands.sort(
-            key=lambda c: (
-                len(set(c.all_trait_ids) & needed_traits) * 3 + len(set(c.all_trait_ids) & comp_tids),
-                c.cost,
-            ),
-            reverse=True,
-        )
-        for c in cands:
-            if len(board) >= target_sz:
-                break
-            board.append(c.api_name)
-    board = board[:8]
-    prefix = "🔓 Unlock Path: " if is_en() else "🔓 8级解锁过渡："
-    return _auto_place_members(board, ds, existing_map), prefix + " | ".join(cond_parts)
+    return [], ""
 
 
 def _build_lv8_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[CompMember], str, bool]:
@@ -1528,9 +1475,11 @@ class HexBoardWidget(QWidget):
         super().leaveEvent(event)
 
 
-class BottomRightWindow(_DraggableOverlayBase):
-    """Bottom-right panel: 4x7 Hex Board with Final / Unlock95 / Lv8-Mid / Early + 1-click stage Team Code copy."""
+class BottomRightWindow(QWidget):
+    """Bottom-right panel: 4x7 Tactical Hex Board with 4 stages (Early / Lv6 / Lv7-8 / Final + optional Unlock95)."""
 
+    position_dragged = Signal(QPoint)          # kept for controller compatibility (bottom-right stays cleanly anchored)
+    position_reset_requested = Signal()
     close_panel_requested = Signal()
     layout_changed = Signal()
     copy_stage_code_requested = Signal(list, str)  # (list[champion_api], stage_label)
@@ -1544,9 +1493,7 @@ class BottomRightWindow(_DraggableOverlayBase):
         self._collapsed = False
         self._unlock95_members: List[CompMember] = []
         self._unlock95_note: str = ""
-        self._lv8_members: List[CompMember] = []
-        self._lv8_note: str = ""
-        self._is_lv8_label: bool = False
+        self._stage_boards: Dict[str, Tuple[List[CompMember], str, str]] = {}
         self._active_members: List[CompMember] = []
 
         self.setWindowFlags(
@@ -1570,57 +1517,20 @@ class BottomRightWindow(_DraggableOverlayBase):
         lay.setContentsMargins(8, 6, 8, 6)
         lay.setSpacing(4)
 
+        # Row 1: Clean Title + Copy Stage Code + Fold + Close (no drag clutter!)
         hdr = QHBoxLayout()
         hdr.setSpacing(4)
-        self.lbl_title = QLabel("✥ 推荐站位（按住拖动）")
-        self.lbl_title.setCursor(Qt.CursorShape.SizeAllCursor)
-        self.lbl_title.setToolTip("按住此处或棋盘任意位置可自由拖动站位图；双击恢复右下角默认位置")
+        self.lbl_title = QLabel("推荐站位")
         self.lbl_title.setStyleSheet("color: #FFE082; font-size: 11px; font-weight: 700;")
         hdr.addWidget(self.lbl_title)
         hdr.addStretch()
 
-        self.btn_final = QPushButton("最终")
-        self.btn_final.setFixedHeight(20)
-        self.btn_final.setToolTip("最终大成站位（含 S19 衍生物位置）")
-        self.btn_final.setStyleSheet("font-size: 10px; padding: 1px 5px;")
-        self.btn_final.setProperty("active", "true")
-        self.btn_final.clicked.connect(lambda: self._switch_mode("final"))
-        hdr.addWidget(self.btn_final)
-
-        self.btn_unlock95 = QPushButton("解锁95")
-        self.btn_unlock95.setFixedHeight(20)
-        self.btn_unlock95.setToolTip("9级解锁阵容（如9羁绊解锁史密奇/解锁5-7费专属过渡阵），点右侧「复制码」一键粘贴")
-        self.btn_unlock95.setStyleSheet(
-            "QPushButton { font-size: 10px; padding: 1px 5px; color: #FFE594; border-color: #B5924E; }"
-            "QPushButton[active='true'] { background: rgba(145, 110, 34, 235); color: #FFFFFF; border-color: #FFF0B8; font-weight: 700; }"
-        )
-        self.btn_unlock95.setProperty("active", "false")
-        self.btn_unlock95.setVisible(False)
-        self.btn_unlock95.clicked.connect(lambda: self._switch_mode("unlock95"))
-        hdr.addWidget(self.btn_unlock95)
-
-        self.btn_mid = QPushButton("中期")
-        self.btn_mid.setFixedHeight(20)
-        self.btn_mid.setToolTip("8级 / 中期过渡站位（与9级大成阵容不同时可单独查看并复制小队码）")
-        self.btn_mid.setStyleSheet("font-size: 10px; padding: 1px 5px;")
-        self.btn_mid.setProperty("active", "false")
-        self.btn_mid.clicked.connect(lambda: self._switch_mode("mid"))
-        hdr.addWidget(self.btn_mid)
-
-        self.btn_early = QPushButton("前期")
-        self.btn_early.setFixedHeight(20)
-        self.btn_early.setToolTip("4~5 人口前期打工站位")
-        self.btn_early.setStyleSheet("font-size: 10px; padding: 1px 5px;")
-        self.btn_early.setProperty("active", "false")
-        self.btn_early.clicked.connect(lambda: self._switch_mode("early"))
-        hdr.addWidget(self.btn_early)
-
         self.btn_copy_stage = QPushButton("复制码")
         self.btn_copy_stage.setFixedHeight(20)
-        self.btn_copy_stage.setToolTip("一键复制当前所选阶段（最终 / 解锁95 / 8级 / 前期）的官方 S19 小队规划器代码")
+        self.btn_copy_stage.setToolTip("一键复制当前所选阶段（前期 / 6级 / 7-8级 / 解锁95 / 最终）的小队规划器代码")
         self.btn_copy_stage.setStyleSheet(
             "QPushButton { background: rgba(24, 68, 76, 225); border: 1px solid #4FC3D9; border-radius: 3px; "
-            "font-size: 10px; padding: 1px 5px; color: #A6F4FF; font-weight: 700; }"
+            "font-size: 10px; padding: 1px 6px; color: #A6F4FF; font-weight: 700; }"
             "QPushButton:hover { background: rgba(36, 98, 108, 240); border-color: #9CF6FF; color: #FFFFFF; }"
         )
         self.btn_copy_stage.clicked.connect(self._emit_copy_current_stage)
@@ -1628,8 +1538,8 @@ class BottomRightWindow(_DraggableOverlayBase):
 
         self.btn_collapse = QPushButton("收起")
         self.btn_collapse.setFixedHeight(20)
-        self.btn_collapse.setToolTip("收起站位图到小按钮")
-        self.btn_collapse.setStyleSheet("font-size: 10px; padding: 1px 5px; color: #C8AA6E;")
+        self.btn_collapse.setToolTip("收起站位图到右下角小按钮")
+        self.btn_collapse.setStyleSheet("font-size: 10px; padding: 1px 6px; color: #C8AA6E;")
         self.btn_collapse.clicked.connect(lambda: self.set_collapsed(True))
         hdr.addWidget(self.btn_collapse)
 
@@ -1645,6 +1555,57 @@ class BottomRightWindow(_DraggableOverlayBase):
         hdr.addWidget(self.btn_close_br)
         lay.addLayout(hdr)
 
+        # Row 2: Chronological 4-Stage Tabs (前期 -> 6级 -> 7级/8级 -> [解锁95] -> 最终)
+        stage_row = QHBoxLayout()
+        stage_row.setSpacing(4)
+
+        self.btn_early = QPushButton("前期")
+        self.btn_early.setFixedHeight(21)
+        self.btn_early.setToolTip("4~5 人口前期打工站位")
+        self.btn_early.setStyleSheet("font-size: 10px; padding: 1px 7px;")
+        self.btn_early.setProperty("active", "false")
+        self.btn_early.clicked.connect(lambda: self._switch_mode("early"))
+        stage_row.addWidget(self.btn_early)
+
+        self.btn_lv6 = QPushButton("6级")
+        self.btn_lv6.setFixedHeight(21)
+        self.btn_lv6.setToolTip("6 人口 D 牌 / 中期关键过渡站位")
+        self.btn_lv6.setStyleSheet("font-size: 10px; padding: 1px 7px;")
+        self.btn_lv6.setProperty("active", "false")
+        self.btn_lv6.clicked.connect(lambda: self._switch_mode("lv6"))
+        stage_row.addWidget(self.btn_lv6)
+
+        self.btn_mid = QPushButton("8级")
+        self.btn_mid.setFixedHeight(21)
+        self.btn_mid.setToolTip("7级 / 8级 锁血成型站位")
+        self.btn_mid.setStyleSheet("font-size: 10px; padding: 1px 7px;")
+        self.btn_mid.setProperty("active", "false")
+        self.btn_mid.clicked.connect(lambda: self._switch_mode("mid"))
+        stage_row.addWidget(self.btn_mid)
+
+        self.btn_unlock95 = QPushButton("解锁95")
+        self.btn_unlock95.setFixedHeight(21)
+        self.btn_unlock95.setToolTip("9级 9羁绊解锁史密奇过渡阵，点上方「复制码」一键粘贴")
+        self.btn_unlock95.setStyleSheet(
+            "QPushButton { font-size: 10px; padding: 1px 6px; color: #FFE594; border-color: #B5924E; }"
+            "QPushButton[active='true'] { background: rgba(145, 110, 34, 235); color: #FFFFFF; border-color: #FFF0B8; font-weight: 700; }"
+        )
+        self.btn_unlock95.setProperty("active", "false")
+        self.btn_unlock95.setVisible(False)
+        self.btn_unlock95.clicked.connect(lambda: self._switch_mode("unlock95"))
+        stage_row.addWidget(self.btn_unlock95)
+
+        self.btn_final = QPushButton("最终")
+        self.btn_final.setFixedHeight(21)
+        self.btn_final.setToolTip("最终大成站位（含 S19 衍生物位置）")
+        self.btn_final.setStyleSheet("font-size: 10px; padding: 1px 7px;")
+        self.btn_final.setProperty("active", "true")
+        self.btn_final.clicked.connect(lambda: self._switch_mode("final"))
+        stage_row.addWidget(self.btn_final)
+
+        stage_row.addStretch()
+        lay.addLayout(stage_row)
+
         self.board = HexBoardWidget(self.img_cache)
         lay.addWidget(self.board)
 
@@ -1654,17 +1615,18 @@ class BottomRightWindow(_DraggableOverlayBase):
         self.lbl_tip.setStyleSheet("color: #A9B9C8; font-size: 10px; padding-top: 2px;")
         lay.addWidget(self.lbl_tip)
 
-        # Collapsed mini pill (clickable to expand, draggable to reposition)
-        self.mini_btn = _DraggableMiniButton("站位 ▲", "点击展开 4×7 推荐站位图")
+        # Collapsed mini pill (fixed in bottom-right, click to expand)
+        self.mini_btn = QPushButton("站位 ▲")
+        self.mini_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mini_btn.setFixedHeight(26)
+        self.mini_btn.setToolTip("点击展开 4×7 推荐站位图")
         self.mini_btn.setStyleSheet(
             "QPushButton { background: qlineargradient(y1:0,y2:1,stop:0 rgba(36,54,72,235),stop:1 rgba(14,22,31,240)); "
             "border: 1px solid #C8AA6E; border-radius: 13px; padding: 2px 10px; "
             "color: #FFE594; font-size: 11px; font-weight: 800; }"
             "QPushButton:hover { background: rgba(52,78,102,245); border-color: #FFF0B8; color: #FFFFFF; }"
         )
-        self.mini_btn.clicked_clean.connect(lambda: self.set_collapsed(False))
-        self.mini_btn.drag_moved.connect(self.move)
-        self.mini_btn.drag_finished.connect(self.position_dragged.emit)
+        self.mini_btn.clicked.connect(lambda: self.set_collapsed(False))
         self.mini_btn.setVisible(False)
         outer.addWidget(self.mini_btn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
         self.retranslate_ui()
@@ -1673,10 +1635,12 @@ class BottomRightWindow(_DraggableOverlayBase):
         if not self._active_members:
             return
         apis = [m.champion_api for m in self._active_members]
+        mid_lbl = self._stage_boards["mid"][2] if "mid" in self._stage_boards else t("board_lv8")
         stage_names = {
             "final": t("board_final"),
             "unlock95": t("board_unlock95"),
-            "mid": t("board_lv8") if self._is_lv8_label else t("board_mid"),
+            "mid": mid_lbl,
+            "lv6": t("board_lv6"),
             "early": t("board_early"),
         }
         self.copy_stage_code_requested.emit(apis, stage_names.get(self._mode, t("board_final")))
@@ -1685,7 +1649,9 @@ class BottomRightWindow(_DraggableOverlayBase):
         self.lbl_title.setText(t("br_title"))
         self.btn_final.setText(t("board_final"))
         self.btn_unlock95.setText(t("board_unlock95"))
-        self.btn_mid.setText(t("board_lv8") if self._is_lv8_label else t("board_mid"))
+        self.btn_lv6.setText(t("board_lv6"))
+        mid_lbl = self._stage_boards["mid"][2] if "mid" in self._stage_boards else t("board_lv8")
+        self.btn_mid.setText(mid_lbl)
         self.btn_early.setText(t("board_early"))
         self.btn_copy_stage.setText(t("copy_stage_code"))
         self.btn_collapse.setText(t("fold"))
@@ -1712,10 +1678,11 @@ class BottomRightWindow(_DraggableOverlayBase):
     def _switch_mode(self, mode: str) -> None:
         self._mode = mode
         for b, m in (
-            (self.btn_final, "final"),
-            (self.btn_unlock95, "unlock95"),
-            (self.btn_mid, "mid"),
             (self.btn_early, "early"),
+            (self.btn_lv6, "lv6"),
+            (self.btn_mid, "mid"),
+            (self.btn_unlock95, "unlock95"),
+            (self.btn_final, "final"),
         ):
             b.setProperty("active", "true" if mode == m else "false")
             b.style().unpolish(b)
@@ -1727,16 +1694,21 @@ class BottomRightWindow(_DraggableOverlayBase):
         self._comp = comp
         self._mode = "final"
         if comp:
+            from data.formations import build_comp_stage_boards
+            self._stage_boards = build_comp_stage_boards(ds, comp)
             self._unlock95_members, self._unlock95_note = _build_unlock95_board(ds, comp)
-            self._lv8_members, self._lv8_note, self._is_lv8_label = _build_lv8_board(ds, comp)
         else:
+            self._stage_boards = {}
             self._unlock95_members, self._unlock95_note = [], ""
-            self._lv8_members, self._lv8_note, self._is_lv8_label = [], "", False
 
+        self.btn_early.setVisible("early" in self._stage_boards)
+        self.btn_lv6.setVisible("lv6" in self._stage_boards)
+        if "mid" in self._stage_boards:
+            self.btn_mid.setText(self._stage_boards["mid"][2])
+            self.btn_mid.setVisible(True)
+        else:
+            self.btn_mid.setVisible(False)
         self.btn_unlock95.setVisible(bool(self._unlock95_members))
-        self.btn_mid.setText(t("board_lv8") if self._is_lv8_label else t("board_mid"))
-        self.btn_mid.setVisible(bool(self._lv8_members))
-        self.btn_early.setVisible(bool(comp and comp.early_members))
         self._switch_mode("final")
 
     def _render(self) -> None:
@@ -1745,21 +1717,16 @@ class BottomRightWindow(_DraggableOverlayBase):
         if self._mode == "unlock95" and self._unlock95_members:
             members = self._unlock95_members
             note = self._unlock95_note
-        elif self._mode == "early" and self._comp.early_members:
-            members = self._comp.early_members
-            note = self._comp.early_info
-        elif self._mode == "mid" and self._lv8_members:
-            members = self._lv8_members
-            note = self._lv8_note
+        elif self._mode in self._stage_boards:
+            members, note, _ = self._stage_boards[self._mode]
         else:
             members = self._comp.members
             note = self._comp.location_info
-            # Append concise unlock hint when viewing Final board of a comp with Lv8/9 unlockables
             if self._unlock95_members and self._unlock95_note:
                 unlock_short = (
-                    "Tip: Switch to [Unlock95] / [Lv8] tab to view & copy the unlock transition board!"
+                    "Tip: Switch to [Unlock95] to view & copy the 9-trait Smeech unlock board!"
                     if is_en() else
-                    "提示：本阵含高费解锁弈子，可切上方「解锁95」或「8级」查看并一键复制过渡小队码！"
+                    "提示：本阵含9羁绊史密奇，可切上方「解锁95」查看并一键复制9羁绊小队码！"
                 )
                 note = f"{unlock_short}\n{note}" if note else unlock_short
 

@@ -344,9 +344,11 @@ def enrich_comp_guidance(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
             if not comp.location_info:
                 comp.location_info = f"前排 {tank_s} 顶第一排吸收火力，核心输出 {carry_s} 沉底安全角落避开敌方集火。"
 
-    # 3. Ensure every comp has an early_members board so the 「前期」 tab is always available!
+    # 3. Ensure every comp has an early_members board & apply S19 tactical hex formations!
     if not comp.early_members:
         comp.early_members = _synthesize_early_members(comp, ds)
+    from data.formations import apply_tactical_formation_to_comp
+    apply_tactical_formation_to_comp(comp, ds)
 
 
 def _lookup_live_aug(aug, live_stats):

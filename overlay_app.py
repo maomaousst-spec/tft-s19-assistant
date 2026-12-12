@@ -1290,19 +1290,11 @@ class TFTAssistantController(QObject):
             by_default = max(r.top() + pad, r.bottom() - bl_h - bl_bottom_margin)
             self.win_bl.move(r.left() + pad, by_default)
 
-        br_pos = self.settings.get("br_custom_pos")
-        if isinstance(br_pos, list) and len(br_pos) == 2:
-            rx, ry = float(br_pos[0]), float(br_pos[1])
-            rx_px = r.left() + int(rx * max(1, r.width() - br_w))
-            ry_px = r.top() + int(ry * max(1, r.height() - br_h))
-            rx_px = max(r.left() + pad, min(r.right() - br_w - pad, rx_px))
-            ry_px = max(r.top() + pad, min(r.bottom() - br_h - pad, ry_px))
-            self.win_br.move(rx_px, ry_px)
-        else:
-            self.win_br.move(
-                r.right() - br_w - pad,
-                max(r.top() + pad, r.bottom() - br_h - pad),
-            )
+        # Bottom-right board stays cleanly anchored in the bottom-right corner (no drag clutter)
+        self.win_br.move(
+            r.right() - br_w - pad,
+            max(r.top() + pad, r.bottom() - br_h - pad),
+        )
         self._assert_topmost()
 
     def quit_app(self) -> None:
