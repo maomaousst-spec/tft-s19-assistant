@@ -265,6 +265,36 @@ class EmblemChartDialog(QDialog):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
 
+        # Compact S19 3-Emblem / Trainer Golem Encounter Quick Strategy Banner
+        golem_box = QFrame()
+        golem_box.setStyleSheet(
+            "QFrame { background: rgba(28, 39, 54, 235); border: 1px solid #C8AA6E; border-radius: 5px; }"
+        )
+        gl = QVBoxLayout(golem_box)
+        gl.setContentsMargins(9, 6, 9, 6)
+        gl.setSpacing(2)
+        g_title = QLabel(
+            "🎲 3-Emblem / Trainer Golem Portal Guide"
+            if is_en() else
+            "🎲 三纹章 / 训练师魔像城邦速查指南（开局直接照抄）"
+        )
+        g_title.setStyleSheet("color: #F5D68E; font-weight: 800; font-size: 12px; border: none; background: transparent;")
+        g_body = QLabel(
+            "① Best Default Cap: Jazz 95 / Smeech (Golem's 3 emblems count toward 9 active traits → near-free Lv9 Smeech unlock!). "
+            "② High-Cap Spikes: Pentakill→7-Pentakill Kayle/Morde · K/DA→15★ K/DA Eve · Spark→7-Spark Jinx/Gwen · Guardian→6-Guard Jax · "
+            "SS Splash Emblems (Avg 3.46–3.61): Dancer/Headliner/Choreo/Swift/Mage/Juggernaut. "
+            "③ Trap: Never force all 3 emblems if 1 is junk — build around 1–2 core emblems and use the 3rd to unlock Smeech!"
+            if is_en() else
+            "① 首选通用天花板：爵士95解史密奇（魔像自带 3 个纹章直接计入 9 羁绊，9 级少换 2~3 张卡白嫖史密奇 + 吃满爵士血量增伤！首推爵士天使 / 古典烬）\n"
+            "② 质变高羁绊纹章：五杀转→7五杀凯尔铁男 ｜ K/DA转→15星K/DA伊芙琳 ｜ 离子转→7离子金克丝格温 ｜ 护卫转→6护卫贾克斯 ｜ SS泛用纹章（均排3.46~3.61）：舞者/主唱/编舞/制作人/迅击/法师/主宰\n"
+            "③ 避坑提醒：千万别硬把魔像 3 个垃圾纹章全塞进一套阵拼成四不像！只围绕 1~2 个高胜核心纹章搭主干，第 3 个留着 9 级凑 9 羁绊解锁史密奇即可！"
+        )
+        g_body.setWordWrap(True)
+        g_body.setStyleSheet("color: #D7E6F5; font-size: 11px; border: none; background: transparent;")
+        gl.addWidget(g_title)
+        gl.addWidget(g_body)
+        root.addWidget(golem_box)
+
         self.search = QLineEdit()
         self.search.setPlaceholderText(
             "Search emblems, traits, or components..."
@@ -297,13 +327,15 @@ class EmblemChartDialog(QDialog):
         hits: List[Tuple[int, str]] = []
         seen: Set[str] = set()
         for c in self.ds.comps:
+            if "[慎玩陷阱]" in (c.name or "") or "[版本陷阱]" in (c.name or ""):
+                continue
             cnt = sum(
                 1 for m in c.members
                 if m.champion_api in self.ds.champions
                 and eq.trait_api_id in self.ds.champions[m.champion_api].all_trait_ids
             )
             if cnt >= 2:
-                short_nm = c.name.split("】")[0].replace("【", "") if "】" in c.name else c.name[:10]
+                short_nm = c.name.split("[")[0].strip()[:12]
                 if short_nm and short_nm not in seen:
                     hits.append((cnt, short_nm))
                     seen.add(short_nm)

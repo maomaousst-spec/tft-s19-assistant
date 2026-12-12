@@ -963,8 +963,8 @@ def classify_comp_bucket(comp) -> str:
     # Keep 热门榜 strictly focused on verified SS/S/A playable climbing comps (avg <= 4.55)
     if comp.avg_rank > 4.55 or comp.tier in ("B", "C", "D"):
         return "niche"
-    # Low-pick (<1.5%) niche comps belong in niche — EXCEPT ultra-strong S/SS capstones (e.g. 合奏·娑娜 3.17)
-    if comp.pick_rate is not None and comp.pick_rate < 1.5 and comp.avg_rank > 3.90:
+    # Low-pick (<1.5%) ultra-rare / survivorship-bias comps (e.g. Lv10 Sona at 0.8% pick) belong in niche, never top of Hot!
+    if comp.pick_rate is not None and comp.pick_rate < 1.5:
         return "niche"
     return "hot"
 
@@ -1038,7 +1038,8 @@ def _apply_daily_hotfix_meta(canonical: List[Any], ds, live_stats: Optional[Live
         seen_u = set()
         for u_spec in raw_c.get("members") or []:
             uname = str(u_spec.get("name") or "").strip()
-            api = champ_by_cn.get(uname)
+            explicit_api = str(u_spec.get("api") or "").strip()
+            api = explicit_api if (explicit_api and explicit_api in ds.champions) else champ_by_cn.get(uname)
             if not api or api in seen_u:
                 continue
             seen_u.add(api)

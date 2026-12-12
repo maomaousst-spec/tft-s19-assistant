@@ -570,8 +570,9 @@ class S19RatingEngine:
         traits: Sequence[Trait],
         champions: Sequence[Champion],
         inspected_champion: Optional[Champion] = None,
+        detected_encounter: str = "",
     ) -> List[CompRecommendation]:
-        """Rank all loaded S19 comps based on screen-detected traits, champions, augments, items, and inspected unit."""
+        """Rank all loaded S19 comps based on screen-detected traits, champions, augments, items, encounter & inspected unit."""
         trait_ids = {t.api_name for t in traits}
         trait_names = {t.api_name: t.name for t in traits}
         champ_apis = {c.api_name for c in champions}
@@ -644,11 +645,22 @@ class S19RatingEngine:
                 if comp_trait_counts:
                     matched_t = []
                     distinct_active = sum(1 for _, c in comp_trait_counts.items() if c >= 2)
-                    score += distinct_active * 14.0
+                    enc_mult = 1.35 if detected_encounter == "三纹章魔像" else 1.0
+                    score += distinct_active * 14.0 * enc_mult
                     for tid, cnt in comp_trait_counts.most_common(4):
-                        score += min(cnt, 5) * 4.5
+                        score += min(cnt, 5) * 4.5 * enc_mult
                         matched_t.append(f"{trait_names[tid]}({cnt})")
                     reasons.append("羁绊:" + "+".join(matched_t[:3]))
+
+            # 2b. Opening Encounter special strategy boost (e.g. 三纹章魔像 -> Jazz95 Smeech + vertical emblem spikes!)
+            if detected_encounter == "三纹章魔像":
+                comp_apis = {m.champion_api for m in comp.members}
+                if "DA_Smeech19" in comp_apis and comp.tier in ("SS", "S", "A") and "[慎玩陷阱]" not in (comp.name or ""):
+                    score += 22.0
+                    reasons.append("🎲三纹章极易9羁绊解史密奇")
+                elif any(k in (comp.name or "") for k in ("五杀乐队", "15星K/DA", "离子火花·金克丝&格温", "护卫·贾克斯", "5非主流")):
+                    score += 12.0
+                    reasons.append("🎲三纹章高羁绊质变")
 
             # 3. Champion match (shop / board champions!)
             if champ_apis:
@@ -1188,8 +1200,8 @@ class ScreenOCRAnalyzer:
         shop_hits = self._ocr_crop(img_rgb, (0.16, 0.78, 0.84, 0.99), max_width=960)
         # Right-side Champion Inspector panel (e.g. right-clicking 顶流明星 5-cost Zeri on bench!)
         inspect_hits = self._ocr_crop(img_rgb, (0.83, 0.15, 1.00, 0.62), max_width=420)
-        # Top encounter / portal banner (e.g. 顶流明星: 4-6 回合前无法登场)
-        top_hits = self._ocr_crop(img_rgb, (0.35, 0.02, 0.76, 0.18), max_width=520)
+        # Top encounter / portal banner (e.g. 顶流明星 / 三纹章魔像 / 神器锻造器 / 棱彩终局)
+        top_hits = self._ocr_crop(img_rgb, (0.26, 0.01, 0.78, 0.19), max_width=560)
 
         res.raw_texts = [t for t, _, _ in center_hits + trait_hits + shop_hits + inspect_hits + top_hits]
         raw_augs, raw_items = self._match_augments_and_items(
@@ -1221,10 +1233,19 @@ class ScreenOCRAnalyzer:
             max_cards=4,
         )
 
-        # Detect opening encounter banner (e.g. 顶流明星)
+        # Detect opening encounter banner (顶流明星 / 三纹章魔像 / 漫游训练师 / 神器锻造器 / 棱彩局)
         top_joined = " ".join(t for t, _, _ in top_hits)
+        top_low = top_joined.lower()
         if "顶流明星" in top_joined or ("5费弈子" in top_joined and "4-6" in top_joined):
             res.detected_encounter = "顶流明星"
+        elif any(k in top_joined for k in ("三纹章", "3个纹章", "魔像", "漫游训练", "训练师魔像", "纹章嘉年华")) or any(
+            k in top_low for k in ("trainer golem", "wandering trainer", "3 emblem")
+        ):
+            res.detected_encounter = "三纹章魔像"
+        elif any(k in top_joined for k in ("神器锻造", "奥恩锻造")) or "artifact anvil" in top_low:
+            res.detected_encounter = "神器锻造器"
+        elif any(k in top_joined for k in ("棱彩派对", "棱彩终局", "棱彩序幕")) or "prismatic" in top_low:
+            res.detected_encounter = "棱彩局"
 
         # 3. Match Active Traits on Left Sidebar + Inspected Champion Panel (CN + EN)
         seen_tr: Set[str] = set()
@@ -1273,5 +1294,6 @@ class ScreenOCRAnalyzer:
             res.detected_traits,
             res.detected_champions,
             inspected_champion=res.inspected_champion,
+            detected_encounter=res.detected_encounter,
         )
         return res

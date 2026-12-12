@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
@@ -117,117 +117,207 @@ def _auto_place_members(apis: List[str], ds: SeasonDataset, existing_map: Dict[s
     return members
 
 
+_SMEECH_SOLVER_CACHE: Dict[Tuple[str, ...], Tuple[List[str], List[str]]] = {}
+
+
 def _solve_smeech_9trait_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[CompMember], List[str]]:
-    """Guaranteed 9-unit board activating >=9 non-unique traits to unlock 7-cost Smeech at Lv9."""
+    """Guaranteed 9-unit board activating >=9 non-unique traits to unlock 7-cost Smeech at Lv9.
+
+    Maximizes kept comp units (including main carries) while using ONLY cheap <=3c/4c non-unlockable
+    fillers (NEVER suggests buying random non-comp 5-costs or foreign unlockables!).
+    """
+    from itertools import combinations
+
     existing_map = {m.champion_api: m for m in comp.members}
-    comp_set = {m.champion_api for m in comp.members if m.champion_api != "DA_Smeech19" and m.champion_api in ds.champions}
-    carries = [m.champion_api for m in comp.members if (m.is_carry or m.items) and m.champion_api in comp_set]
-    if not carries:
-        carries = [m.champion_api for m in comp.members if m.champion_api in comp_set]
-
-    base_pool = [
-        c for c in ds.champions.values()
-        if c.api_name != "DA_Smeech19" and c.cost <= 5 and not c.is_unlockable
+    comp_keepable = [
+        m.champion_api
+        for m in comp.members
+        if m.champion_api in ds.champions
+        and m.champion_api != "DA_Smeech19"
+        and ds.champions[m.champion_api].cost <= 5
     ]
-    seen_p = {c.api_name for c in base_pool}
-    for a in comp_set:
-        if a not in seen_p and ds.champions[a].cost <= 5:
-            base_pool.append(ds.champions[a])
-            seen_p.add(a)
+    comp_set = set(comp_keepable)
+    carry_set = {
+        m.champion_api
+        for m in comp.members
+        if (m.is_carry or m.items) and m.champion_api in comp_set
+    }
+    cache_key = (tuple(sorted(comp_keepable)), tuple(sorted(carry_set)))
+    if cache_key in _SMEECH_SOLVER_CACHE:
+        cached_b, cached_trs = _SMEECH_SOLVER_CACHE[cache_key]
+        return _auto_place_members(cached_b, ds, existing_map), list(cached_trs)
 
-    def _run_from_seeds(seeds: List[str]) -> Tuple[List[str], List[str]]:
-        board = list(seeds)
-        while len(board) < 9:
-            cur_cnt: Counter = Counter()
-            for a in board:
-                for tid in _non_unique_tids(ds.champions[a], ds):
-                    cur_cnt[tid] += 1
-            best_c: Optional[str] = None
-            best_sc = -1e9
-            for ch in base_pool:
-                if ch.api_name in board:
-                    continue
-                tids = _non_unique_tids(ch, ds)
-                act_gain = 0
-                pair_open = 0.0
-                waste = 0
-                for tid in tids:
-                    ml = min(ds.traits[tid].levels.keys())
-                    if cur_cnt[tid] + 1 == ml:
-                        act_gain += 1
-                    elif cur_cnt[tid] >= ml:
-                        waste += 1
-                    elif cur_cnt[tid] == 0 and ml == 2:
-                        pair_open += 1.0
-                    elif cur_cnt[tid] + 1 < ml:
-                        pair_open += 0.5
-                in_comp = 1.6 if ch.api_name in comp_set else 0.0
-                t3_bonus = 2.8 if len(tids) >= 3 else 0.0
-                sc = act_gain * 14.0 + pair_open * 2.6 - waste * 3.0 + t3_bonus + in_comp - ch.cost * 0.1
-                if sc > best_sc:
-                    best_sc = sc
-                    best_c = ch.api_name
-            if not best_c:
-                break
-            board.append(best_c)
+    tid_min = {
+        tid: min(tr.levels.keys())
+        for tid, tr in ds.traits.items()
+        if tr.levels and min(tr.levels.keys()) >= 2
+    }
+    champ_nu = {
+        api: [tid for tid in ch.all_trait_ids if tid in tid_min]
+        for api, ch in ds.champions.items()
+    }
 
-        # Polish with 1-swap to hit >= 9 non-unique traits!
-        for _ in range(30):
-            cur_trs = _active_non_unique_traits(board, ds)
-            if len(cur_trs) >= 9:
+    def _active_trs(board: List[str]) -> List[str]:
+        cnt: Counter = Counter()
+        for a in board:
+            for tid in champ_nu.get(a, ()):
+                cnt[tid] += 1
+        return [ds.traits[tid].label() for tid, c in cnt.items() if c >= tid_min[tid]]
+
+    def _eval(board: List[str]) -> Tuple[int, int, int, int, int, int]:
+        trs = _active_trs(board)
+        n_act = len(trs)
+        kept = sum(1 for a in board if a in comp_set)
+        carries = sum(1 for a in board if a in carry_set)
+        filler_cost = sum(ds.champions[a].cost for a in board if a not in comp_set)
+        return (1 if n_act >= 9 else 0, min(n_act, 9), kept, carries, -filler_cost, n_act)
+
+    # Cheap non-unlockable filler pool (<= 4 cost, strictly preferring <= 3 cost 3-trait bridges; ZERO random 5-costs!)
+    fillers = [
+        c.api_name
+        for c in ds.champions.values()
+        if c.api_name not in comp_set
+        and c.api_name != "DA_Smeech19"
+        and c.cost <= 4
+        and not c.is_unlockable
+        and len(champ_nu.get(c.api_name, ())) >= 2
+    ]
+    fillers.sort(key=lambda a: (-len(champ_nu[a]), ds.champions[a].cost, a))
+    cheap_fillers = [a for a in fillers if ds.champions[a].cost <= 3][:24]
+    pool = list(comp_keepable) + fillers[:34]
+
+    def _beam_complete(seed: List[str], cand_pool: List[str], width: int = 12) -> List[List[str]]:
+        beam = [list(seed)]
+        while beam and len(beam[0]) < 9:
+            nxt = []
+            seen_b: Set[frozenset] = set()
+            for b in beam:
+                bset = set(b)
+                cnt: Counter = Counter(tid for a in b for tid in champ_nu.get(a, ()))
+                rem = 9 - len(b)
+                scored = []
+                for a in cand_pool:
+                    if a in bset:
+                        continue
+                    tids = champ_nu.get(a, ())
+                    ag = sum(1 for tid in tids if cnt[tid] + 1 == tid_min[tid])
+                    po = sum(
+                        1.0 if (cnt[tid] == 0 and tid_min[tid] == 2) else 0.45
+                        for tid in tids
+                        if cnt[tid] + 1 < tid_min[tid]
+                    )
+                    ws = sum(1 for tid in tids if cnt[tid] >= tid_min[tid])
+                    in_c = 1 if a in comp_set else 0
+                    sc = (
+                        ag * 15.0
+                        + (po * 3.1 if rem > 1 else 0.0)
+                        - ws * 3.2
+                        + len(tids) * 1.5
+                        + in_c * 3.6
+                        - ds.champions[a].cost * 0.28
+                    )
+                    scored.append((sc, a))
+                scored.sort(reverse=True)
+                for _, a in scored[:6]:
+                    nb = b + [a]
+                    sig = frozenset(nb)
+                    if sig in seen_b:
+                        continue
+                    seen_b.add(sig)
+                    nxt.append((_eval(nb), nb))
+            nxt.sort(key=lambda x: x[0], reverse=True)
+            beam = [nb for _, nb in nxt[:width]]
+        return beam
+
+    comp_sorted = sorted(
+        comp_keepable,
+        key=lambda a: (1 if a in carry_set else 0, len(champ_nu.get(a, ())), -ds.champions[a].cost),
+        reverse=True,
+    )
+    comp_by_t = sorted(
+        comp_keepable,
+        key=lambda a: (len(champ_nu.get(a, ())), 1 if a in carry_set else 0, -ds.champions[a].cost),
+        reverse=True,
+    )
+
+    seed_states: List[Tuple[str, ...]] = []
+    seen_seeds: Set[frozenset] = set()
+
+    def _add_seed(seq: Sequence[str]) -> None:
+        fs = frozenset(seq)
+        if fs not in seen_seeds:
+            seen_seeds.add(fs)
+            seed_states.append(tuple(seq))
+
+    for k in range(min(len(comp_sorted), 7), 1, -1):
+        _add_seed(comp_sorted[:k])
+        _add_seed(comp_by_t[:k])
+    top6 = comp_sorted[:6]
+    for i in range(len(top6)):
+        _add_seed(top6[:i] + top6[i + 1:])
+    # Also test high-value 4-unit comp subsets (guarantees e.g. Classical Jhin keeps Jhin+Thresh+Galio+Lucian!)
+    if len(comp_sorted) >= 5:
+        for sub in combinations(comp_sorted[:7], 4):
+            _add_seed(sub)
+            if len(seed_states) >= 48:
                 break
-            base_n = len(cur_trs)
+    _add_seed(())
+
+    best_board: List[str] = []
+    best_key: Tuple[int, ...] = (-1,)
+    for seed in seed_states:
+        for b in _beam_complete(list(seed), pool, width=10):
+            k = _eval(b)
+            if k > best_key:
+                best_key = k
+                best_board = list(b)
+
+    # If still < 9 traits (rare), try wider cheap-filler beam from 4-unit comp subsets
+    if not best_board or best_key[0] == 0:
+        for sub in combinations(comp_sorted[:min(len(comp_sorted), 8)], min(4, len(comp_sorted))):
+            for b in _beam_complete(list(sub), cheap_fillers or fillers[:24], width=14):
+                k = _eval(b)
+                if k > best_key:
+                    best_key = k
+                    best_board = list(b)
+            if best_key[0] == 1:
+                break
+
+    # Final 1-swap polish to maximize kept comp units & minimize filler cost while keeping >= 9 traits
+    if best_board:
+        for _ in range(15):
             improved = False
-            for start_i in (len(seeds), 0):
-                for i in range(start_i, len(board)):
-                    for ch in base_pool:
-                        if ch.api_name in board:
-                            continue
-                        cand = board[:i] + [ch.api_name] + board[i + 1:]
-                        if len(_active_non_unique_traits(cand, ds)) > base_n:
-                            board = cand
-                            improved = True
-                            break
-                    if improved:
+            for i in range(len(best_board)):
+                for a in pool:
+                    if a in best_board:
+                        continue
+                    nb = best_board[:i] + [a] + best_board[i + 1:]
+                    nk = _eval(nb)
+                    if nk > best_key:
+                        best_key = nk
+                        best_board = nb
+                        improved = True
                         break
                 if improved:
                     break
             if not improved:
                 break
-        return board, _active_non_unique_traits(board, ds)
 
-    # Try keeping top 2 carries first, then top 1 carry, then verified S19 3-trait bridge core -> guarantees >= 9 traits!
-    best_board: List[str] = []
-    best_trs: List[str] = []
-    for seed_list in (carries[:2], carries[:1], []):
-        b, trs = _run_from_seeds(seed_list)
-        if len(trs) > len(best_trs):
-            best_board, best_trs = b, trs
-        if len(best_trs) >= 9:
-            break
+    best_trs = _active_trs(best_board) if best_board else []
     if len(best_trs) < 9:
-        # Instant verified 9-non-unique-trait templates (zero 5-costs except Zeri, <1ms!)
-        # 1) Zeri-preserving 9-trait template (9 traits: 迅击/法师/主宰/爵士/主唱/电子舞曲/护卫/古典/安可)
-        # 2) Universal 9-trait low-cost template (9 traits with zero 5-costs!)
-        templates = [
-            ["DA_Zeri19", "DA_Annie19", "DA_Galio19", "DA_Jax19", "DA_Jhin19", "DA_Lucian19", "DA_Nasus19", "DA_Swain19", "DA_Vi19"],
-            ["DA_Ziggs19", "DA_Annie19", "DA_Galio19", "DA_Jax19", "DA_Jhin19", "DA_Lucian19", "DA_Nasus19", "DA_Swain19", "DA_Vi19"],
-        ]
-        # Prefer Zeri template when Zeri is in the comp, else check which template shares more comp units
-        templates.sort(
-            key=lambda tpl: (
-                1 if ("DA_Zeri19" in comp_set and "DA_Zeri19" in tpl) else 0,
-                sum(1 for a in tpl if a in comp_set),
-            ),
-            reverse=True,
-        )
-        for tpl in templates:
+        # Guaranteed fallback (zero random 5-costs: 9 cheap 1-3c/4c units activating 9 non-unique traits)
+        for tpl in (
+            ["DA_Ziggs19", "DA_Annie19", "DA_Galio19", "DA_Jax19", "DA_Jhin19", "DA_Lucian19", "DA_Nasus19", "DA_Swain19", "DA_Ekko19"],
+            ["DA_Ziggs19", "DA_Yunara19", "DA_Annie19", "DA_Lux19", "DA_Ekko19", "DA_Jhin19", "DA_Thresh19", "DA_Galio19", "DA_Lucian19"],
+        ):
             valid = [a for a in tpl if a in ds.champions]
             if len(valid) == 9:
-                trs_c = _active_non_unique_traits(valid, ds)
+                trs_c = _active_trs(valid)
                 if len(trs_c) >= 9:
                     best_board, best_trs = valid, trs_c
                     break
+
+    _SMEECH_SOLVER_CACHE[cache_key] = (list(best_board), list(best_trs))
     return _auto_place_members(best_board, ds, existing_map), best_trs
 
 
@@ -236,10 +326,19 @@ def _build_unlock95_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[CompM
     apis = [m.champion_api for m in comp.members if m.champion_api in ds.champions]
     if "DA_Smeech19" in apis:
         members, trs = _solve_smeech_9trait_board(ds, comp)
+        comp_set = set(apis)
+        kept_n = sum(1 for m in members if m.champion_api in comp_set)
+        swap_n = max(0, len(members) - kept_n)
         if is_en():
-            hint = f"🔓 Unlock Smeech (Lv9): {len(trs)} active non-unique traits ({'/'.join(trs[:5])}...). Click Copy for Team Planner!"
+            hint = (
+                f"🔓 Unlock Smeech (Lv9): keeps {kept_n} comp units + {swap_n} cheap fillers → {len(trs)} active traits "
+                f"({'/'.join(trs[:5])}…). Tip: 3-Emblem Golem counts toward 9 traits!"
+            )
         else:
-            hint = f"🔓 解锁史密奇(9级)：此9人激活 {len(trs)} 个非单人羁绊（{'/'.join(trs[:5])}…），点「复制码」一键贴小队规划器！"
+            hint = (
+                f"🔓 解锁史密奇(9级)：保留本阵 {kept_n} 人 + 仅补 {swap_n} 张低费打工卡即开 {len(trs)} 个非单人羁绊"
+                f"（{'/'.join(trs[:5])}…）｜有「三纹章魔像」时可少换 2~3 张直接白嫖解锁！"
+            )
         return members, hint
     return [], ""
 
