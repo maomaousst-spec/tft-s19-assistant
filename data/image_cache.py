@@ -7,11 +7,8 @@ from pathlib import Path
 from typing import Dict, Optional, Set
 
 import requests
-import urllib3
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QPixmap
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 HEADERS = {
     "User-Agent": (
@@ -69,8 +66,12 @@ class ImageCache(QObject):
         return self._scaled[key]
 
     def _download(self, url: str, disk: Path) -> None:
+        if not isinstance(url, str) or not url.startswith("https://"):
+            self._inflight.discard(url)
+            self._failed.add(url)
+            return
         try:
-            r = requests.get(url, headers=HEADERS, timeout=10, verify=False)
+            r = requests.get(url, headers=HEADERS, timeout=10)
             if r.status_code == 200 and len(r.content) > 64:
                 tmp = disk.with_suffix(".tmp")
                 tmp.write_bytes(r.content)

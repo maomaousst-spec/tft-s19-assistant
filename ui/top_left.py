@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Set
-import webbrowser
 
 from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -21,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from data.analyzer import CompRecommendation
 from data.image_cache import ImageCache
+from data.safe_url import safe_open_url
 from i18n import is_en, t
 from models import Champion, CompMember, SeasonDataset, TeamComp
 from ui.theme import TIER_COLORS, cost_color
@@ -731,7 +731,7 @@ class TopLeftHubWindow(QWidget):
 
     def _open_current_guide(self) -> None:
         if self.current_comp and self.current_comp.guide_url:
-            webbrowser.open(self.current_comp.guide_url)
+            safe_open_url(self.current_comp.guide_url)
 
     def set_data(
         self,

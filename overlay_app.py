@@ -47,6 +47,7 @@ from ui.dialogs import (
     TempChampionDialog,
 )
 from ui.theme import HEXTECH_QSS
+from data.safe_url import safe_open_url
 from ui.tier_board import TierBoardDialog
 from ui.top_left import TopLeftHubWindow
 from ui.widgets import MiniTogglePill, ToastOverlay
@@ -57,11 +58,6 @@ try:
 except Exception:
     win32con = None  # type: ignore
     win32gui = None  # type: ignore
-
-try:
-    from pynput import keyboard as pynput_kb
-except Exception:
-    pynput_kb = None  # type: ignore
 
 
 GAME_CANDIDATES = (
@@ -147,9 +143,6 @@ class HotkeyBridge(QObject):
         self._app = app
         self._registered_ids: List[int] = []
         self._filter = _NativeHotkeyFilter(self._on_hotkey_id)
-        self._fallback_listener = None
-        self._alt_down = False
-        self._ctrl_down = False
 
     def start(self) -> None:
         self._app.installNativeEventFilter(self._filter)
@@ -168,15 +161,6 @@ class HotkeyBridge(QObject):
             if user32.RegisterHotKey(None, hid, mods, vk):
                 self._registered_ids.append(hid)
 
-        # Fallback to pynput only if RegisterHotKey failed to claim Home/F1
-        if 1 not in self._registered_ids and 2 not in self._registered_ids and pynput_kb is not None:
-            self._fallback_listener = pynput_kb.Listener(
-                on_press=self._on_press,
-                on_release=self._on_release,
-            )
-            self._fallback_listener.daemon = True
-            self._fallback_listener.start()
-
     def stop(self) -> None:
         user32 = ctypes.windll.user32
         for hid in self._registered_ids:
@@ -189,12 +173,6 @@ class HotkeyBridge(QObject):
             self._app.removeNativeEventFilter(self._filter)
         except Exception:
             pass
-        if self._fallback_listener is not None:
-            try:
-                self._fallback_listener.stop()
-            except Exception:
-                pass
-            self._fallback_listener = None
 
     def _on_hotkey_id(self, hid: int) -> None:
         if hid in (1, 2):
@@ -209,22 +187,6 @@ class HotkeyBridge(QObject):
             self.analyze_screen.emit()
         elif hid == 8:
             self.copy_code.emit()
-
-    def _on_press(self, key) -> None:
-        if key in (pynput_kb.Key.alt, pynput_kb.Key.alt_l, pynput_kb.Key.alt_r):
-            self._alt_down = True
-
-    def _on_release(self, key) -> None:
-        if key in (pynput_kb.Key.alt, pynput_kb.Key.alt_l, pynput_kb.Key.alt_r):
-            self._alt_down = False
-        elif key in (pynput_kb.Key.home, pynput_kb.Key.f1):
-            self.toggle_ui.emit()
-        elif key == pynput_kb.Key.f2:
-            self.toggle_bottom.emit()
-        elif key == pynput_kb.Key.up and self._alt_down:
-            self.prev_comp.emit()
-        elif key == pynput_kb.Key.down and self._alt_down:
-            self.next_comp.emit()
 
 
 class TFTAssistantController(QObject):
@@ -499,9 +461,8 @@ class TFTAssistantController(QObject):
         self._latest_release_url = release_url
         # Add quick clickable menu item in system tray too
         if hasattr(self, "tray") and self.tray.contextMenu():
-            import webbrowser
             act_upd = QAction(f"🆕 下载新版本 {latest_tag}", self.tray.contextMenu())
-            act_upd.triggered.connect(lambda: webbrowser.open(release_url))
+            act_upd.triggered.connect(lambda: safe_open_url(release_url))
             self.tray.contextMenu().insertAction(self.tray.contextMenu().actions()[0], act_upd)
         msg = (
             f"🆕 New version {latest_tag} available on GitHub Releases (click tray icon to download)"

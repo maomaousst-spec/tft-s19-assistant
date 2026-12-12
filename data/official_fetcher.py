@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
-import urllib3
 
 from models import (
     Augment,
@@ -30,8 +29,6 @@ from models import (
     Trait,
     UnlockTask,
 )
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 HEADERS = {
     "User-Agent": (
@@ -196,7 +193,7 @@ class OfficialDataFetcher:
         return self._build_dataset(raw)
 
     def _get_json(self, url: str, timeout: int = 12) -> Any:
-        r = requests.get(url, headers=HEADERS, timeout=timeout, verify=False)
+        r = requests.get(url, headers=HEADERS, timeout=timeout)
         r.raise_for_status()
         return r.json()
 

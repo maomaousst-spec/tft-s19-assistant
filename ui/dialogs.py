@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import sys
 import time
-import webbrowser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -31,6 +30,7 @@ from PySide6.QtWidgets import (
 from data.image_cache import ImageCache
 from data.live_stats import LiveItemStat, LiveMetaStats
 from data.official_fetcher import decode_team_planner_code, sort_comp_members
+from data.safe_url import safe_open_url
 from data.sheet_importer import parse_sheet_or_codes
 from i18n import is_en, t
 from models import Champion, CompMember, Equip, SeasonDataset, TeamComp
@@ -931,7 +931,7 @@ class BatchImportDialog(QDialog):
         if self.sheet_url:
             btn_open_sheet = QPushButton("打开本周表格")
             btn_open_sheet.setToolTip(self.sheet_url)
-            btn_open_sheet.clicked.connect(lambda: webbrowser.open(self.sheet_url))
+            btn_open_sheet.clicked.connect(lambda: safe_open_url(self.sheet_url))
             opt_row.addWidget(btn_open_sheet)
 
         btn_paste = QPushButton("从剪贴板粘贴")
@@ -1271,7 +1271,7 @@ class SettingsDialog(QDialog):
         if url:
             self.settings["sheet_url"] = url
             self.settings_saved.emit(self.settings)
-            webbrowser.open(url)
+            safe_open_url(url)
 
     def _open_sheet_importer(self) -> None:
         url = self.in_sheet_url.text().strip()
@@ -1424,14 +1424,15 @@ class FeedbackDialog(QDialog):
         act_row.setSpacing(8)
         btn_mail = QPushButton("✉ " + t("send_email"))
         btn_mail.clicked.connect(
-            lambda: webbrowser.open(
-                f"mailto:{self.FEEDBACK_EMAIL}?subject=TFT%20S19%20Assistant%20Feedback"
+            lambda: safe_open_url(
+                f"mailto:{self.FEEDBACK_EMAIL}?subject=TFT%20S19%20Assistant%20Feedback",
+                allow_mailto=True,
             )
         )
         act_row.addWidget(btn_mail, 1)
 
         btn_gh = QPushButton("🐙 " + t("open_github_issues"))
-        btn_gh.clicked.connect(lambda: webbrowser.open(self.GITHUB_ISSUES_URL))
+        btn_gh.clicked.connect(lambda: safe_open_url(self.GITHUB_ISSUES_URL))
         act_row.addWidget(btn_gh, 1)
         bl.addLayout(act_row)
         root.addWidget(box)
