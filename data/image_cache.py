@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, Optional, Set
@@ -16,6 +18,7 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
     )
 }
+_RETRY_FAILED_AFTER_SEC = 60.0
 
 
 class ImageCache(QObject):
@@ -27,13 +30,33 @@ class ImageCache(QObject):
         self.img_dir.mkdir(parents=True, exist_ok=True)
         self._mem: Dict[str, QPixmap] = {}
         self._scaled: Dict[tuple[str, int, int], QPixmap] = {}
+        self._lock = threading.Lock()
         self._inflight: Set[str] = set()
-        self._failed: Set[str] = set()
+        self._failed_at: Dict[str, float] = {}
+        self._closed = False
         self._pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="imgcache")
+
+    def shutdown(self) -> None:
+        self._closed = True
+        try:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
 
     def _path_for(self, url: str) -> Path:
         h = hashlib.sha1(url.encode("utf-8")).hexdigest()
         return self.img_dir / f"{h}.bin"
+
+    def _can_schedule(self, url: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if self._closed or url in self._inflight:
+                return False
+            ts = self._failed_at.get(url)
+            if ts is not None and (now - ts) < _RETRY_FAILED_AFTER_SEC:
+                return False
+            self._inflight.add(url)
+            return True
 
     def get_pixmap(self, url: str, width: int = 0, height: int = 0) -> Optional[QPixmap]:
         if not url:
@@ -49,9 +72,12 @@ class ImageCache(QObject):
                 self._mem[url] = pm
                 return self._scale(url, pm, width, height)
 
-        if url not in self._inflight and url not in self._failed:
-            self._inflight.add(url)
-            self._pool.submit(self._download, url, disk)
+        if self._can_schedule(url):
+            try:
+                self._pool.submit(self._download, url, disk)
+            except Exception:
+                with self._lock:
+                    self._inflight.discard(url)
         return None
 
     def _scale(self, url: str, pm: QPixmap, w: int, h: int) -> QPixmap:
@@ -66,29 +92,38 @@ class ImageCache(QObject):
         return self._scaled[key]
 
     def _download(self, url: str, disk: Path) -> None:
-        if not isinstance(url, str) or not url.startswith("https://"):
-            self._inflight.discard(url)
-            self._failed.add(url)
+        if self._closed or not isinstance(url, str) or not url.startswith("https://"):
+            with self._lock:
+                self._inflight.discard(url)
+                self._failed_at[url] = time.monotonic()
             return
         try:
             r = requests.get(url, headers=HEADERS, timeout=10)
             if r.status_code == 200 and len(r.content) > 64:
-                tmp = disk.with_suffix(".tmp")
+                tmp = disk.with_name(f"{disk.name}.{threading.get_ident()}.tmp")
                 tmp.write_bytes(r.content)
                 tmp.replace(disk)
-                self._inflight.discard(url)
-                self.image_loaded.emit(url)
+                with self._lock:
+                    self._inflight.discard(url)
+                    self._failed_at.pop(url, None)
+                if not self._closed:
+                    self.image_loaded.emit(url)
                 return
         except Exception:
             pass
-        self._inflight.discard(url)
-        self._failed.add(url)
+        with self._lock:
+            self._inflight.discard(url)
+            self._failed_at[url] = time.monotonic()
 
     def prefetch(self, urls: list[str]) -> None:
         for u in urls:
-            if not u or u in self._mem or u in self._inflight or u in self._failed:
+            if not u or u in self._mem:
                 continue
             disk = self._path_for(u)
             if not (disk.exists() and disk.stat().st_size > 0):
-                self._inflight.add(u)
-                self._pool.submit(self._download, u, disk)
+                if self._can_schedule(u):
+                    try:
+                        self._pool.submit(self._download, u, disk)
+                    except Exception:
+                        with self._lock:
+                            self._inflight.discard(u)

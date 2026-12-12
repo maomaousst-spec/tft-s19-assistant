@@ -54,10 +54,15 @@ class LocalStorage:
                 pass
         return data
 
+    def _atomic_write_json(self, path: Path, obj: Any) -> None:
+        """Write JSON via temp file + atomic replace so sudden crash/kill can never corrupt user data."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
     def save_settings(self, settings: Dict[str, Any]) -> None:
-        self.settings_path.write_text(
-            json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        self._atomic_write_json(self.settings_path, settings)
 
     def load_favorites(self) -> set[str]:
         if self.favorites_path.exists():
@@ -70,9 +75,7 @@ class LocalStorage:
         return set()
 
     def save_favorites(self, fav_ids: set[str]) -> None:
-        self.favorites_path.write_text(
-            json.dumps(sorted(fav_ids), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        self._atomic_write_json(self.favorites_path, sorted(fav_ids))
 
     def _parse_comp_items(self, raw_list: List[Dict[str, Any]], default_source: str) -> List[TeamComp]:
         result: List[TeamComp] = []
@@ -203,10 +206,7 @@ class LocalStorage:
         return []
 
     def save_custom_comps(self, comps: List[TeamComp]) -> None:
-        self.custom_comps_path.write_text(
-            json.dumps(self._serialize_comps(comps), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        self._atomic_write_json(self.custom_comps_path, self._serialize_comps(comps))
 
     def load_sheet_comps(self) -> List[TeamComp]:
         comps, _ = self.load_sheet_comps_with_status()
@@ -258,7 +258,5 @@ class LocalStorage:
             "expires_ts": expires_ts,
             "comps": self._serialize_comps(comps),
         }
-        self.sheet_comps_path.write_text(
-            json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        self._atomic_write_json(self.sheet_comps_path, envelope)
         return expires_at

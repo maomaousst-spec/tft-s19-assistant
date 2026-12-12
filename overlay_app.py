@@ -322,9 +322,7 @@ class TFTAssistantController(QObject):
         self.win_bl.layout_changed.connect(self._reposition_windows)
         self.win_br.layout_changed.connect(self._reposition_windows)
         self.win_bl.position_dragged.connect(lambda p: self._on_panel_dragged("bl_custom_pos", p, self.win_bl))
-        self.win_br.position_dragged.connect(lambda p: self._on_panel_dragged("br_custom_pos", p, self.win_br))
         self.win_bl.reset_position_requested.connect(lambda: self._reset_panel_pos("bl_custom_pos", "左下装备栏"))
-        self.win_br.reset_position_requested.connect(lambda: self._reset_panel_pos("br_custom_pos", "右下站位图"))
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(_make_tray_icon(), self.app)
@@ -497,31 +495,38 @@ class TFTAssistantController(QObject):
                 enrich_comp_augments(c, self.ds, self.live_stats)
             # Keep ds.comps pointing purely to our unified zero-Tencent comp list for Equip/Emblem/Sheet lookups!
             self.ds.comps = list(self.all_comps)
-            if self.rating_engine is None:
-                self.rating_engine = S19RatingEngine(self.ds, self.all_comps, self.live_stats)
-            else:
-                self.rating_engine.update_live_stats(self.live_stats)
-                self.rating_engine.update_comps(self.all_comps)
+            # Atomic reference swap instead of mutating live engine in-place (100% thread-safe with OCR workers!)
+            self.rating_engine = S19RatingEngine(self.ds, self.all_comps, self.live_stats)
 
     def _on_dataset_loaded(self, ds: SeasonDataset, live: LiveMetaStats) -> None:
+        prev_comp_id = self.current_comp.comp_id if self.current_comp else ""
+        prev_comp_name = self.current_comp.name if self.current_comp else ""
         self.ds = ds
         self.live_stats = live or LiveMetaStats()
         self._rebuild_all_comps()
         self._apply_responsive_scale(force=True)
 
-        # Prefetch icons & pre-warm RapidOCR engine in background so first Augment/Anvil pops in ~0.3s!
+        # Prefetch icons & pre-warm RapidOCR engine once in background so first Augment/Anvil pops in ~0.3s!
         urls = [c.portrait_url for c in ds.champions.values()]
         urls += [s.portrait_url for s in ds.summons.values()]
         urls += [e.image_url for e in ds.equips.values() if e.is_show]
         urls += [t.image_url for t in ds.traits.values()]
         urls += [a.image_url for a in ds.augments.values() if a.image_url]
         self.img_cache.prefetch(urls)
-        threading.Thread(target=self.ocr_analyzer.warmup, daemon=True).start()
+        if not getattr(self, "_ocr_warmed", False):
+            self._ocr_warmed = True
+            threading.Thread(target=self.ocr_analyzer.warmup, daemon=True).start()
 
-        if self.all_comps:
+        # Preserve active comp selection on manual refresh instead of yanking board back to #1
+        restored = next((c for c in self.all_comps if c.comp_id == prev_comp_id), None) if prev_comp_id else None
+        if restored is None and prev_comp_name:
+            restored = next((c for c in self.all_comps if c.name == prev_comp_name), None)
+        if restored is not None:
+            self.current_comp = restored
+        elif self.all_comps:
             self.current_comp = self.all_comps[0]
-        self.banned_apis.clear()
-        self.temp_apis.clear()
+            self.banned_apis.clear()
+            self.temp_apis.clear()
         self._refresh_all_views()
         if self._sheet_status_msg and "自动清理" in self._sheet_status_msg:
             self.toast.show_message(self._sheet_status_msg, self._anchor_rect, 4500)
@@ -757,8 +762,8 @@ class TFTAssistantController(QObject):
             w.setWindowOpacity(0.0)
         self.app.processEvents()
 
-        scr = self.app.primaryScreen()
         r = self._anchor_rect
+        scr = self._screen_for_rect(r)
         pm = scr.grabWindow(0, r.left(), r.top(), r.width(), r.height()) if scr else None
 
         for w in (self.win_tl, self.win_bl, self.win_br, self.pill_tl):
@@ -928,7 +933,8 @@ class TFTAssistantController(QObject):
     def _poll_choice_screen(self) -> None:
         """Fast & reliable auto-detector for Augment & Artifact/Radiant choice screens (720p..4K)."""
         if (
-            not self.settings.get("auto_detect_choices", True)
+            not self.ui_visible
+            or not self.settings.get("auto_detect_choices", True)
             or not self.ds
             or not self.rating_engine
             or self._scanning
@@ -946,7 +952,7 @@ class TFTAssistantController(QObject):
             if self.choice_badges.is_showing:
                 self.choice_badges.hide_all()
             return
-        scr = self.app.primaryScreen()
+        scr = self._screen_for_rect(game_rect)
         if scr is None:
             return
 
@@ -989,7 +995,7 @@ class TFTAssistantController(QObject):
 
     def _on_auto_choices_ready(self, res: ScreenAnalysisResult) -> None:
         self._auto_scanning = False
-        if not self.settings.get("auto_detect_choices", True):
+        if not self.ui_visible or not self.settings.get("auto_detect_choices", True) or self._has_blocking_dialog_open():
             self.choice_badges.hide_all()
             return
         if res.detected_augments or res.detected_items:
@@ -1051,8 +1057,8 @@ class TFTAssistantController(QObject):
         sec = int(self.settings.get("total_usage_seconds") or 0) + 60
         self.settings["total_usage_seconds"] = sec
         last_prompt = int(self.settings.get("last_sponsor_prompt_sec") or 0)
-        # Remind every 3 cumulative hours (10,800s) of usage
-        if sec - last_prompt >= 10800:
+        # Remind every 3 cumulative hours (10,800s), deferring cleanly if user is mid-Augment pick or has modal open
+        if sec - last_prompt >= 10800 and not self.choice_badges.is_showing and not self._has_blocking_dialog_open():
             self.settings["last_sponsor_prompt_sec"] = sec
             self.storage.save_settings(self.settings)
             self.open_sponsor_dialog(auto_triggered=True, usage_hours=sec / 3600.0)
@@ -1157,10 +1163,14 @@ class TFTAssistantController(QObject):
         nxt = not cur
         self.settings["show_bottom_left"] = nxt
         self.settings["show_bottom_right"] = nxt
+        self.storage.save_settings(self.settings)
         if self.ui_visible:
             self.win_bl.setVisible(nxt)
             self.win_br.setVisible(nxt)
         self.toast.show_message("完整四角模式" if nxt else "精简模式（仅保留左上栏）", self._anchor_rect, 1400)
+
+    def _screen_for_rect(self, rect: QRect):
+        return self.app.screenAt(rect.center()) or self.app.primaryScreen()
 
     def _primary_screen_rect(self) -> QRect:
         scr = self.app.primaryScreen()
@@ -1185,7 +1195,19 @@ class TFTAssistantController(QObject):
             p1 = win32gui.ClientToScreen(hwnd, (c_rect[2], c_rect[3]))
             w, h = p1[0] - p0[0], p1[1] - p0[1]
             if w >= 800 and h >= 600:
-                dpr = self.app.primaryScreen().devicePixelRatio() if self.app.primaryScreen() else 1.0
+                cx, cy = p0[0] + w // 2, p0[1] + h // 2
+                # Match the monitor containing the game window so secondary monitors use their own DPR!
+                scr = self.app.primaryScreen()
+                for cand_scr in self.app.screens():
+                    sg = cand_scr.geometry()
+                    cdpr = float(cand_scr.devicePixelRatio() or 1.0)
+                    if (
+                        sg.left() * cdpr <= cx <= (sg.right() + 1) * cdpr
+                        and sg.top() * cdpr <= cy <= (sg.bottom() + 1) * cdpr
+                    ):
+                        scr = cand_scr
+                        break
+                dpr = float(scr.devicePixelRatio() or 1.0) if scr else 1.0
                 return QRect(int(p0[0] / dpr), int(p0[1] / dpr), int(w / dpr), int(h / dpr))
         except Exception:
             pass
@@ -1298,8 +1320,30 @@ class TFTAssistantController(QObject):
         self._assert_topmost()
 
     def quit_app(self) -> None:
-        self._choice_watch_timer.stop()
+        for tmr in (self._choice_watch_timer, self._track_timer, self._usage_timer, self._auto_refresh_timer):
+            try:
+                tmr.stop()
+            except Exception:
+                pass
+        try:
+            self.storage.save_settings(self.settings)
+        except Exception:
+            pass
         self.choice_badges.hide_all()
+        for w in (
+            self._temp_dlg, self._emblem_dlg, self._equip_dlg, self._tier_dlg,
+            self._tier_board_dlg, self._settings_dlg, self._sponsor_dlg, self._guide_dlg,
+            self.win_choice, self.win_tl, self.win_bl, self.win_br, self.pill_tl, self.toast,
+        ):
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+        try:
+            self.img_cache.shutdown()
+        except Exception:
+            pass
         self.hotkeys.stop()
         self.tray.hide()
         self.app.quit()
