@@ -42,33 +42,33 @@ CURATED_S19_GUIDES: List[Tuple[Tuple[str, ...], str, str, str]] = [
     ),
     (
         ("莫德凯撒", "凯尔"),
-        "前期羊刀给低费攻速牌（纳尔/吉格斯）配主宰五杀连胜过渡，尽量追低费五杀星级为莫德凯撒铺路。",
-        "7级上4个不同五杀/迅击弈子解锁凯尔，同时凑9总星级五杀解锁莫德凯撒；8级D2星凯尔+主坦，上9优先补派克（摇滚恶魔）或蔚（主宰）/史密奇。",
-        "主坦莫德凯撒/约里克对位敌方主C第一排吃伤，凯尔沉底安全角落拉满羊刀攻速，防敌方刺客/控场。",
+        "前期给任意海之歌2装秒解艾希开2迅击连胜打工，红霸符优先合（4阶段没重伤打不动前排）；仅在有「五杀乐队纹章」时再冲高五杀铁男。",
+        "7级上4个不同五杀/迅击弈子解锁凯尔，同时凑9总星级五杀解锁莫德凯撒；8级D2星凯尔+铁男稳血，上9补高费五杀/摇滚恶魔。",
+        "主坦莫德凯撒/约里克前排抗伤，凯尔与卡尔萨斯分站左右底角安全输出，确保凯尔读满4秒圣剑落点。",
     ),
     (
         ("凯尔", "史密奇"),
-        "前期羊刀给纳尔或吉格斯配主宰/五杀过渡，3阶段补摇滚恶魔稳血，保留爵士与迅击低费牌。",
-        "7级上4个不同五杀/迅击解锁凯尔；8级D2星凯尔和前排锁血上9，9级切「解锁95」9羁绊解锁史密奇。",
-        "前排主宰/约里克顶前排抗伤，凯尔站角落安全输出，根据对面主C位置左右互换对位。",
+        "前期给海之歌2装秒解艾希开2迅击连胜打工（2★羊刀芸阿娜>艾希>吉格斯）；凯尔首选红霸符+虚空杖+强袭者/科技枪，不刚需羊刀。",
+        "7级上4个不同五杀/迅击解锁凯尔；8级D2星凯尔和约里克稳血（装备少可下梅尔挂吉格斯开4迅击），上9切「解锁95」9羁绊解史密奇。",
+        "约里克单顶第一排吸收火力，洛克/斯维因二排保护，凯尔与梅尔分站底排避开AOE，奥拉夫放对角挡钩/吃控。",
     ),
     (
         ("萨勒芬妮", "吉格斯"),
         "2阶段选秀前刷新4次解锁萨勒芬妮，2星吉格斯带1件装备解可酷伯；前期挂高能流行打连胜或吃利息。",
         "5-6级卡50金慢D三星吉格斯/可酷伯/萨勒芬妮，高能流行放技10次解璐璐、5杀解小炮、900热度解提莫。",
-        "可酷伯单顶第一排聚怪，前排可分担第二排防融化，吉格斯与萨勒芬妮等后排分散沉底防AOE。",
+        "可酷伯单顶第一排聚怪，盖伦/斯维因二排防融化，吉格斯、萨勒芬妮、崔丝塔娜底排分散防AOE。",
     ),
     (
         ("奇亚娜", "伊芙琳"),
-        "前期用 K/DA 或真实伤害打工，战士/刺客装先给低费前排，3个不同 K/DA 或非主流上场解锁伊芙琳。",
-        "6-7级慢D或速7D出2星伊芙琳/奇亚娜稳血，优先补齐高非主流/KDA羁绊，成型后追三或上8/9补派克（高非主流）/KDA阿卡丽/蒙多医生。",
-        "前排顶第一排拉扯仇恨，奇亚娜、伊芙琳和男枪站两侧伺机切入敌方后排主C。",
+        "【无需K/DA转】非主流自带技能暴击，凑3个不同非主流（或真伤）即可解锁伊芙琳，完全不绑定K/DA！",
+        "6-7级慢D三星奇亚娜/伊芙琳/古拉加斯，8级开4非主流+3真伤+2主宰+2护卫，9级补派克开5非主流；低费不胡也可速8/9转男枪+阿萝拉。",
+        "古拉加斯与奇亚娜顶前排同侧切入，伊芙琳站同侧三排跟进偷底角，阿萝拉与男枪沉底输出，艾克站异侧底角牵制。",
     ),
     (
         ("贾克斯", "萨勒芬妮"),
-        "2阶段选秀前刷新4次解锁萨勒芬妮，前期护卫拼电子舞曲/法师过渡，战士装给贾克斯、法装给萨勒芬妮。",
-        "6-7级卡利息慢D三星贾克斯与萨勒芬妮，前排补6护卫硬度和功能装（日炎/离子），3星后上8/9补蔚（电子舞曲）与蒙多医生/芮尔。",
-        "护卫全员第一排横向一字排开，贾克斯站侧翼避开敌方爆发集火、顺势切入，萨勒芬妮沉底角落输出。",
+        "2-3选秀前必D4下解锁萨勒芬妮（彻底不带烈娜塔），前期开局抢大剑/水滴，战士装给贾克斯、鬼书虚空杖给萨勒芬妮。",
+        "6级卡50利息慢D三星贾克斯/萨勒芬妮 + 狗头/莉莉娅/凯南，7级开6护卫质变，8级优先补1张蔚（2电子舞曲AOE质变）。",
+        "内瑟斯(1,2)顶前排先吃第一波伤害，贾克斯站其身后二排(2,1)防开局被集火，奎桑提远离武器防暴毙，萨勒芬妮沉底安全输出。",
     ),
     (
         ("薇恩", "格雷福斯"),
@@ -146,7 +146,7 @@ CURATED_S19_GUIDES: List[Tuple[Tuple[str, ...], str, str, str]] = [
         ("霞", "迦娜"),
         "前期用伊泽瑞尔带霞的物理装备过渡，尽量走连胜保血，上场霞后累计玩家伤害解猴子/李青、赚25利息解迦娜。",
         "4-2拉8，血量健康直接冲9；霞在场打满2.5万伤解孙悟空、赚25利息解迦娜、40玩家伤解李青，9-10级大成。",
-        "孙悟空第一排单顶聚怪，霞站底角吃经纪人增伤，迦娜站敌方主C同侧开局直接吹风控制。",
+        "孙悟空、李青与蒙多/蕾欧娜前排承伤聚怪，霞站底角吃经纪人增伤，迦娜站敌方主C同侧吹风控制。",
     ),
     (
         ("萨勒芬妮", "妮蔻"),
@@ -263,7 +263,8 @@ def enrich_comp_guidance(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
     if isinstance(hf, dict):
         for entry in hf.get("curated_guides") or []:
             req = entry.get("units") or []
-            if req and all(u in unit_names for u in req):
+            excl = entry.get("exclude_units") or []
+            if req and all(u in unit_names for u in req) and not any(eu in unit_names for eu in excl):
                 hotfix_matched = (
                     str(entry.get("early_info") or ""),
                     str(entry.get("d_time") or ""),
@@ -342,7 +343,17 @@ def enrich_comp_guidance(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
                     base_mid = f"4-2拉8级搜2星 {carry_s} 与前排 {tank_s} 锁血，上9优先补 {lv9_picks} 拉满上限。"
                 comp.d_time = f"{unlock_s}；{base_mid}" if unlock_s else base_mid
             if not comp.location_info:
-                comp.location_info = f"前排 {tank_s} 顶第一排吸收火力，核心输出 {carry_s} 沉底安全角落避开敌方集火。"
+                ranged_carries = [c for c in carries if _parse_int(c.attack_range, 1) >= 3]
+                melee_carries = [c for c in carries if _parse_int(c.attack_range, 1) <= 2]
+                if ranged_carries and melee_carries:
+                    rc_s = "、".join(c.display_name for c in ranged_carries[:2])
+                    mc_s = "、".join(c.display_name for c in melee_carries[:2])
+                    comp.location_info = f"前排 {tank_s} 顶第一排先吃伤，近战核心 {mc_s} 侧翼/二排跟进输出，远程主C {rc_s} 沉底安全角避开集火。"
+                elif ranged_carries:
+                    rc_s = "、".join(c.display_name for c in ranged_carries[:2])
+                    comp.location_info = f"前排 {tank_s} 顶第一排吸收火力，核心输出 {rc_s} 沉底安全角落避开敌方集火。"
+                else:
+                    comp.location_info = f"前排 {tank_s} 先吃第一波伤害，近战核心 {carry_s} 站侧翼或二排切入收割。"
 
     # 3. Ensure every comp has an early_members board & apply S19 tactical hex formations!
     if not comp.early_members:
@@ -408,7 +419,8 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
     if isinstance(hf, dict) and not (comp.source == "每日速报" and picked):
         for entry in hf.get("curated_guides") or []:
             req = entry.get("units") or []
-            if req and all(u in comp_unit_names for u in req):
+            excl = entry.get("exclude_units") or []
+            if req and all(u in comp_unit_names for u in req) and not any(eu in comp_unit_names for eu in excl):
                 for anm in entry.get("augments") or []:
                     a = aug_by_name.get(str(anm).strip())
                     if not a:
@@ -586,6 +598,9 @@ def get_comp_precondition(comp: TeamComp, ds: SeasonDataset, live_stats: Optiona
             note = str(rule.get("note") or "").strip()
             if not note:
                 continue
+            excl = rule.get("exclude_units") or []
+            if any(eu in unit_names for eu in excl):
+                continue
             req_all = rule.get("require_all") or []
             if req_all:
                 if all(k in hay for k in req_all):
@@ -612,7 +627,7 @@ SLEEPER_SPOTLIGHTS: List[Dict[str, str]] = [
     {
         "tag": "SS 专属",
         "title": "凯南英雄专属 ·「他是电 他是光」",
-        "stats": "实测均排 3.42 · 前四 68.5% · 吃鸡 28.4%",
+        "stats": "实测均排 3.22 · 前四 71.6% · 吃鸡 31.7%",
         "precondition": "2-1 刷到海克斯「他是电 他是光」无脑拿！凯南变身真伤刺客，每击杀永久加真伤。",
         "guide": "核心装备：珠光护手 + 正义之手 + 夜之锋刃/饮血；6人口慢D三星凯南，搭 6护卫 / 3真实伤害，冷门统治级吃鸡。",
         "search_comp": "凯南强化专属",
@@ -650,12 +665,12 @@ SLEEPER_SPOTLIGHTS: List[Dict[str, str]] = [
         "search_comp": "贾克斯",
     },
     {
-        "tag": "专属偷分",
-        "title": "鳄鱼专属「救生员值班中」& 瑟提专属「爆梗重拳」",
-        "stats": "瑟提专属前四 46.7% · 鳄鱼专属 37.0%（仅天胡装备可拿）",
-        "precondition": "仅在 2-1 手里已有对口近战装（饮血/血手/正义/泰坦）且海之歌/古典乐胡牌时再选，装备不对千万别硬拿！",
-        "guide": "6人口小D二星锁血再追三星主C，鳄鱼搭 7海之歌 + 艾希副C，瑟提搭 4主唱 4古典乐，无同行才能稳吃分。",
-        "search_comp": "鳄鱼强化专属",
+        "tag": "上限变阵",
+        "title": "15星K/DA·伊芙琳（有 K/DA 转职时）",
+        "stats": "15星K/DA 均排 3.45 · 3★寡妇锁决赛圈",
+        "precondition": "仅在拿到 K/DA 转职 / 巨星能量时切入；没 K/DA 转直接玩热门榜「非主流·奇亚娜&伊芙琳」纯 4/5 非主流！",
+        "guide": "6-7级慢D三星寡妇/奇亚娜/酒桶，K/DA转给3★奇亚娜，大剑全给奇亚娜、寡妇不要青龙刀（纳什/法爆/帽子）。",
+        "search_comp": "15星K/DA",
     },
 ]
 
