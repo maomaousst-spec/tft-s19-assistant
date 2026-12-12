@@ -386,6 +386,7 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
     import re as _re
     def _norm_aug_base(name: str) -> str:
         s = _re.sub(r"[\s\+]+$", "", name or "")
+        s = _re.sub(r"[，,]\s*等级\d+$", "", s)
         s = _re.sub(r"\s*(?:III|II|I|3|2|1)$", "", s).strip()
         return s
 
@@ -491,8 +492,11 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
         if bracket_traits and not (bracket_traits & comp_active_traits):
             continue
         st = _lookup_live_aug(a, live_stats)
-        # Skip weak/trap generic augments (keep trait emblems/specifics even if global avg varies)
-        if not bracket_traits and st and st.samples >= 30 and st.avg_placement >= 4.58:
+        # Skip D/C-tier trap augments — INCLUDING weak trait emblems/crests (e.g. 非主流之环 5.97, K/DA之环 6.01, 海之歌之环 5.39)!
+        if st and st.samples >= 30 and st.avg_placement >= (4.65 if bracket_traits else 4.55):
+            continue
+        # Do not let unverified (no-stat) generic emblems crowd out proven S/A augments
+        if st is None and bracket_traits and any(k in a.name for k in ("之环", "之冕", "之魂", "棱彩巡演")):
             continue
 
         text = f"{a.name} {desc}"

@@ -662,16 +662,34 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
                         key=lambda kv: (float(kv[1].get("play_rate") or 0.0), -float(kv[1].get("avg_rank") or 5.0)),
                         reverse=True,
                     )
-                    resolved = []
+                    resolved: List[Tuple[str, Dict[str, Any]]] = []
+                    seen_eq: Set[str] = set()
                     for iname, st in ranked_eq:
                         eapi = eq_by_cn.get(iname, "")
-                        if eapi and eapi in ds.equips and eapi not in resolved:
+                        if eapi and eapi in ds.equips and eapi not in seen_eq:
+                            seen_eq.add(eapi)
                             resolved.append((eapi, st))
-                    items_list = [e for e, _ in resolved[:3]]
-                    for e, st in resolved[:3]:
+                    # Never put two non-stacking anti-heal burn items (e.g. 莫雷洛秘典 + 红霸符) in the same unit's primary 3!
+                    burn_names = {"莫雷洛秘典", "红霸符", "日炎斗篷"}
+                    prim_pairs: List[Tuple[str, Dict[str, Any]]] = []
+                    extra_baks: List[str] = []
+                    has_burn = False
+                    for eapi, st in resolved:
+                        enm = ds.equips[eapi].name
+                        if len(prim_pairs) < 3:
+                            if enm in burn_names:
+                                if has_burn:
+                                    extra_baks.append(eapi)
+                                    continue
+                                has_burn = True
+                            prim_pairs.append((eapi, st))
+                        else:
+                            extra_baks.append(eapi)
+                    items_list = [e for e, _ in prim_pairs]
+                    for e, st in prim_pairs:
                         if float(st.get("play_rate") or 0.0) >= 0.65 or float(st.get("necessity") or 0.0) >= 0.28:
                             locked_list.append(e)
-                    backup_list = [e for e, _ in resolved[3:6]]
+                    backup_list = [e for e in extra_baks if e not in items_list][:3]
 
             ch = ds.champions[api]
             # STRICT 3-star rule: ONLY 1/2/3-cost reroll units can EVER have 3★ (never 4-cost or 5-cost!)
@@ -1026,6 +1044,15 @@ def _apply_daily_hotfix_meta(canonical: List[Any], ds, live_stats: Optional[Live
                         m.locked_items = kept_locks or final_eqs[:1]
                         m.backup_items = [b for b in (m.backup_items or []) if b not in final_eqs]
                         m.is_carry = True
+            bak_ov = ov.get("backup_overrides") or {}
+            if isinstance(bak_ov, dict) and bak_ov:
+                for m in comp.members:
+                    ch = ds.champions.get(m.champion_api)
+                    if not ch or ch.display_name not in bak_ov:
+                        continue
+                    new_baks = [e for e in (_resolve_eq(x) for x in bak_ov[ch.display_name]) if e and e not in (m.items or [])]
+                    if new_baks:
+                        m.backup_items = new_baks[:3]
             break
 
     # 2. Build daily_injected_comps (brand-new 48h hotfix comps not yet split out in 40k sliding stats!)

@@ -48,12 +48,20 @@ _DEFAULT_ROLE_FALLBACKS: Dict[str, Tuple[str, ...]] = {
 }
 
 _ROLE_ARTIFACT_FALLBACKS: Dict[str, Tuple[str, ...]] = {
-    "as":      ("DA_Artifact_NavoriFlickerblade", "DA_Artifact_GamblersBlade", "DA_Artifact_WitsEnd", "DA_Artifact_Fishbones"),
-    "ad":      ("DA_Artifact_Fishbones", "DA_Artifact_GoldCollector", "DA_Artifact_CappaJuice", "DA_Artifact_NavoriFlickerblade"),
-    "mana":    ("DA_Artifact_Dawncore", "DA_Artifact_Manazane", "DA_Artifact_LichBane", "DA_Artifact_EternalPact"),
-    "ap":      ("DA_Artifact_Dawncore", "DA_Artifact_Manazane", "DA_Artifact_LudensTempest", "DA_Artifact_ZhonyasParadox"),
-    "bruiser": ("DA_Artifact_DeathsDefiance", "DA_Artifact_TitanicHydra", "DA_Artifact_RapidFireCannon", "DA_Artifact_Mittens"),
-    "tank":    ("DA_Artifact_AegisOfDawn", "DA_Artifact_LightshieldCrest", "DA_Artifact_MogulsMail", "DA_Artifact_AegisOfDusk"),
+    "as":       ("DA_Artifact_NavoriFlickerblade", "DA_Artifact_GamblersBlade", "DA_Artifact_WitsEnd", "DA_Artifact_Fishbones"),
+    "ad":       ("DA_Artifact_Fishbones", "DA_Artifact_GoldCollector", "DA_Artifact_CappaJuice", "DA_Artifact_NavoriFlickerblade"),
+    "mana":     ("DA_Artifact_Dawncore", "DA_Artifact_Manazane", "DA_Artifact_LichBane", "DA_Artifact_EternalPact"),
+    "ap":       ("DA_Artifact_Dawncore", "DA_Artifact_Manazane", "DA_Artifact_LudensTempest", "DA_Artifact_ZhonyasParadox"),
+    "ap_melee": ("DA_Artifact_LichBane", "DA_Artifact_ZhonyasParadox", "DA_Artifact_SeekersArmguard", "DA_Artifact_DeathsDefiance"),
+    "bruiser":  ("DA_Artifact_DeathsDefiance", "DA_Artifact_TitanicHydra", "DA_Artifact_RapidFireCannon", "DA_Artifact_Mittens"),
+    "tank":     ("DA_Artifact_AegisOfDawn", "DA_Artifact_LightshieldCrest", "DA_Artifact_MogulsMail", "DA_Artifact_AegisOfDusk"),
+}
+
+_TANK_ONLY_ARTIFACTS: Set[str] = {
+    "飞升护符", "顽强不屈", "大亨之铠", "碎舰者", "光盾徽章", "黎明圣盾", "黄昏圣盾", "激发之匣", "探索者的护臂",
+}
+_SPECIAL_EXCLUDE_NAMES: Set[str] = {
+    "天祈绘卷", "异兽绘卷", "光明版幸运装备宝箱", "幸运装备宝箱",
 }
 
 
@@ -589,13 +597,7 @@ class BottomLeftWindow(_DraggableOverlayBase):
         outer.addWidget(self.mini_btn, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
 
     def retranslate_ui(self) -> None:
-        self.lbl_title.setText(t("br_title"))
-        self.btn_final.setText(t("board_final"))
-        self.btn_mid.setText(t("board_mid"))
-        self.btn_early.setText(t("board_early"))
-        self.btn_collapse.setText(t("fold"))
-        self.mini_btn.setText(t("mini_board"))
-        self.board.update()
+        self.mini_btn.setText(t("mini_items"))
 
     def apply_scale(self, scale: float) -> None:
         self._ui_scale = max(0.70, min(1.30, float(scale)))
@@ -838,6 +840,7 @@ class BottomLeftWindow(_DraggableOverlayBase):
                     rad_by_base[clean_nm] = e
 
         # 1. Live Master+ Artifacts & Radiants where this champion is a verified top holder
+        is_ranged = _parse_int(ch.attack_range, 1) >= 3
         art_hits: List[Tuple[float, Equip, str]] = []
         rad_hits: List[Tuple[float, Equip, str]] = []
         seen_art: Set[str] = set()
@@ -847,8 +850,16 @@ class BottomLeftWindow(_DraggableOverlayBase):
                 eq = eq_by_name.get(nm)
                 if not eq or st.category not in ("artifact", "radiant"):
                     continue
+                if eq.name in _SPECIAL_EXCLUDE_NAMES or nm in _SPECIAL_EXCLUDE_NAMES:
+                    continue
+                # Never recommend pure tank/stall artifacts (e.g. 飞升护符) to squishy backline ranged carries!
+                if st.category == "artifact" and is_ranged and eq.name in _TANK_ONLY_ARTIFACTS:
+                    continue
                 for hu in st.top_units:
                     if hu.unit_name == ch.display_name:
+                        # Guard against noisy low-sample or weak-placement outliers
+                        if hu.samples < 40 or hu.avg_placement > 4.40:
+                            break
                         tip = (
                             f"[{st.tier} {'Artifact' if st.category == 'artifact' else 'Radiant'}] {eq.label()}\n"
                             f"{ch.label()} Top4 {hu.top4_rate:.0f}% · Avg {hu.avg_placement:.2f} ({hu.samples} games)\n"
@@ -869,10 +880,37 @@ class BottomLeftWindow(_DraggableOverlayBase):
         art_hits.sort(key=lambda x: x[0])
         rad_hits.sort(key=lambda x: x[0])
 
-        # 2. Fill remaining Artifact slots from role-matched S/SS live Artifacts (up to 3)
-        primary_role = "tank" if _parse_int(ch.attack_range, 1) <= 2 else "ad"
-        if slot_plan and slot_plan[0][0] in ds.equips:
-            primary_role = _classify_item_role(ds.equips[slot_plan[0][0]])
+        # 2. Infer champion's true tactical role from ALL 3 items + attack range (never let Shojin/Nashor turn Jax/Eve into mana mages!)
+        role_votes: Counter = Counter()
+        item_names_joined = ""
+        for eapi, _, _ in slot_plan[:3]:
+            if eapi in ds.equips:
+                eq_obj = ds.equips[eapi]
+                item_names_joined += " " + eq_obj.name
+                role_votes[_classify_item_role(eq_obj)] += 1
+
+        if not is_ranged:
+            if (role_votes["ap"] >= 1 or "纳什" in item_names_joined) and role_votes["tank"] < 2:
+                primary_role = "ap_melee"
+            elif role_votes["bruiser"] >= 2:
+                primary_role = "bruiser"
+            elif role_votes["tank"] >= 2:
+                primary_role = "tank"
+            elif role_votes["bruiser"] >= 1:
+                primary_role = "bruiser"
+            else:
+                primary_role = "tank"
+        else:
+            if role_votes["as"] >= 1 and (role_votes["ad"] >= 1 or "鬼索" in item_names_joined or "红霸符" in item_names_joined):
+                primary_role = "as"
+            elif role_votes["ad"] >= 2 or "无尽" in item_names_joined or "轻语" in item_names_joined:
+                primary_role = "ad"
+            elif role_votes["ap"] >= 2:
+                primary_role = "ap"
+            elif role_votes:
+                primary_role = role_votes.most_common(1)[0][0]
+            else:
+                primary_role = "ad"
         if len(art_hits) < 3:
             for aapi in _ROLE_ARTIFACT_FALLBACKS.get(primary_role, ()):
                 if len(art_hits) >= 3:
