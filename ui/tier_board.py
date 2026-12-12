@@ -71,9 +71,9 @@ def deduplicate_comps_for_board(
     hot_pool.sort(key=_rank_key)
     niche_pool.sort(
         key=lambda c: (
-            0 if c.avg_rank is not None else 1,
+            0 if (c.avg_rank is not None or c.source == "每日速报") else 1,
             tier_ord.get(c.tier, 4),
-            c.avg_rank if c.avg_rank is not None else 9.0,
+            c.avg_rank if c.avg_rank is not None else (5.0 - float(c.sort_score or 0.0) * 0.05),
         )
     )
 
@@ -81,8 +81,13 @@ def deduplicate_comps_for_board(
         kept: List[TeamComp] = []
         kept_sigs: List[Tuple[Set[str], Set[str]]] = []
         for c in items:
-            if "强化专属" in c.name:
+            # Canonical 40k clusters, daily hotfix comps & hero-augment comps are already deduplicated
+            # by merge_and_deduplicate_comps — never drop distinct archetypes (e.g. 非主流·阿萝拉&梅尔 vs 爵士天使·凯尔&梅尔)!
+            if "强化专属" in c.name or c.source in ("胜率大盘", "每日速报"):
                 kept.append(c)
+                uset = {m.champion_api for m in c.members if m.champion_api in ds.champions}
+                carries = {m.champion_api for m in c.members if (m.is_carry or m.items) and m.champion_api in ds.champions}
+                kept_sigs.append((uset, carries or set(list(uset)[:3])))
                 continue
             uset = {m.champion_api for m in c.members if m.champion_api in ds.champions}
             carries = {m.champion_api for m in c.members if (m.is_carry or m.items) and m.champion_api in ds.champions}
@@ -93,7 +98,7 @@ def deduplicate_comps_for_board(
                 inter = len(uset & ku)
                 union = max(1, len(uset | ku))
                 carry_overlap = bool(carries & kc)
-                if (inter >= 5 and carry_overlap) or (inter / union >= 0.58 and carry_overlap):
+                if (inter >= 6 and carry_overlap) or (inter / union >= 0.72 and carry_overlap):
                     is_dup = True
                     break
             if not is_dup:

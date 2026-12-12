@@ -899,9 +899,9 @@ class TopLeftHubWindow(QWidget):
             tier_ord = {"SS": 0, "S": 1, "A": 2, "B": 3, "C": 4, "D": 5}
             out.sort(
                 key=lambda c: (
-                    0 if c.avg_rank is not None else 1,
+                    0 if (c.avg_rank is not None or c.source == "每日速报") else 1,
                     tier_ord.get(c.tier, 4),
-                    c.avg_rank if c.avg_rank is not None else 9.0,
+                    c.avg_rank if c.avg_rank is not None else (5.0 - float(c.sort_score or 0.0) * 0.05),
                 )
             )
         return out

@@ -949,6 +949,9 @@ def _apply_daily_hotfix_meta(canonical: List[Any], ds, live_stats: Optional[Live
             excl = ov.get("exclude_units") or []
             if any(eu in unames for eu in excl):
                 continue
+            if ov.get("display_name"):
+                has_sheet_tag = " [表]" in (comp.name or "")
+                comp.name = str(ov["display_name"]).strip() + (" [表]" if has_sheet_tag else "")
             if ov.get("tier"):
                 comp.tier = str(ov["tier"]).upper()
             if ov.get("sort_bonus") is not None:

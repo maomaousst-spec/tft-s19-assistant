@@ -398,9 +398,12 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
             picked_names.add(base_nm)
 
     # 2. Seed comp-specific pro recommended augments from live hotfix curated_guides (e.g. 羁绊天梯 for Kayle, 刷新.exe for Pop)
+    if len(picked) >= 6:
+        comp.augments_recomm = picked[:6]
+        return
     aug_by_name = {a.name: a for a in unique_augs}
     hf = getattr(live_stats, "hotfix_guides", None) if live_stats else None
-    if isinstance(hf, dict):
+    if isinstance(hf, dict) and not (comp.source == "每日速报" and picked):
         for entry in hf.get("curated_guides") or []:
             req = entry.get("units") or []
             if req and all(u in comp_unit_names for u in req):
@@ -563,7 +566,7 @@ _PRECONDITION_RULES: List[Tuple[Tuple[str, ...], str]] = [
 
 def get_comp_precondition(comp: TeamComp, ds: SeasonDataset, live_stats: Optional[LiveMetaStats] = None) -> str:
     """Return concrete S19 entry precondition (前置条件) for any comp, preferring live hotfix rules."""
-    if comp.source == "表格导入" and comp.opening_note and len(comp.opening_note.strip()) >= 8 and not any(
+    if comp.source in ("表格导入", "每日速报") and comp.opening_note and len(comp.opening_note.strip()) >= 8 and not any(
         b in comp.opening_note for b in ("基于外服", "来源：表格导入")
     ):
         return comp.opening_note.strip()
