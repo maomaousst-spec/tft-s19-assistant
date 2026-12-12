@@ -23,9 +23,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from data.comp_guides import SLEEPER_SPOTLIGHTS, get_comp_precondition
+from data.comp_guides import build_live_sleeper_spotlights, get_comp_precondition
 from data.image_cache import ImageCache
-from data.live_stats import LiveMetaStats
+from data.live_stats import LiveMetaStats, classify_comp_bucket, lookup_live_augment_stat
 from i18n import is_en
 from models import Augment, SeasonDataset, TeamComp
 from ui.theme import TIER_COLORS
@@ -41,63 +41,67 @@ def deduplicate_comps_for_board(
     all_comps: List[TeamComp],
     ds: SeasonDataset,
 ) -> Tuple[List[TeamComp], List[TeamComp]]:
-    """Collapse overlapping Meta-40K / Official / Sheet comps into one canonical entry per archetype.
+    """Split unified deduplicated comps into (mainstream_hot_comps, niche_and_hero_aug_comps).
 
-    Returns (mainstream_comps, hero_augment_comps), each sorted by tier + live meta score.
+    Preserves 1-to-1 consistency with TopLeftOverlay's 热门榜 / 冷门专属 tabs and guarantees zero duplicates.
     """
     tier_ord = {"SS": 0, "S": 1, "A": 2, "B": 3, "C": 4, "D": 5}
-    hero_augs: List[TeamComp] = []
-    pool: List[TeamComp] = []
+    niche_pool: List[TeamComp] = []
+    hot_pool: List[TeamComp] = []
 
     for c in all_comps:
-        if "强化专属" in c.name:
-            hero_augs.append(c)
+        b = classify_comp_bucket(c)
+        if b == "niche":
+            niche_pool.append(c)
         else:
-            pool.append(c)
+            hot_pool.append(c)
 
-    # Prefer Meta-40K & Official comps that carry real 40k stats; merge duplicates sharing >=5 units & a carry
     def _rank_key(c: TeamComp) -> Tuple[int, int, float, int]:
-        has_stats = 0 if (c.avg_rank is not None and c.pick_rate is not None) else 1
-        src_prio = {"胜率大盘": 0, "官方严选": 1, "表格导入": 2, "我的阵容": 3}.get(c.source, 4)
+        has_stats = 0 if (c.avg_rank is not None or c.source == "每日速报") else 1
+        src_prio = {"胜率大盘": 0, "每日速报": 1, "表格导入": 2, "我的阵容": 3}.get(c.source, 4)
         sc = float(c.sort_score or 0.0)
         if c.source == "官方严选" and c.avg_rank is not None:
-            # Normalize official score onto same scale as meta40k for cross-source ordering
-            sc = (4.70 - c.avg_rank) * 22.0 + min(14.0, (c.pick_rate or 0.0) * 1.45)
-        return (has_stats, tier_ord.get(c.tier, 4), -sc, src_prio)
+            sc = (
+                (4.70 - c.avg_rank) * 28.0
+                + ((c.win_rate or 12.0) - 12.0) * 0.25
+                + min(10.0, (c.pick_rate or 0.0) * 1.15)
+            )
+        return (has_stats, tier_ord.get(c.tier, 4), -round(sc, 2), src_prio)
 
-    pool.sort(key=_rank_key)
+    hot_pool.sort(key=_rank_key)
+    niche_pool.sort(
+        key=lambda c: (
+            0 if c.avg_rank is not None else 1,
+            tier_ord.get(c.tier, 4),
+            c.avg_rank if c.avg_rank is not None else 9.0,
+        )
+    )
 
-    kept: List[TeamComp] = []
-    kept_sigs: List[Tuple[Set[str], Set[str]]] = []
+    def _dedup_list(items: List[TeamComp]) -> List[TeamComp]:
+        kept: List[TeamComp] = []
+        kept_sigs: List[Tuple[Set[str], Set[str]]] = []
+        for c in items:
+            if "强化专属" in c.name:
+                kept.append(c)
+                continue
+            uset = {m.champion_api for m in c.members if m.champion_api in ds.champions}
+            carries = {m.champion_api for m in c.members if (m.is_carry or m.items) and m.champion_api in ds.champions}
+            if not carries:
+                carries = set(list(uset)[:3])
+            is_dup = False
+            for ku, kc in kept_sigs:
+                inter = len(uset & ku)
+                union = max(1, len(uset | ku))
+                carry_overlap = bool(carries & kc)
+                if (inter >= 5 and carry_overlap) or (inter / union >= 0.58 and carry_overlap):
+                    is_dup = True
+                    break
+            if not is_dup:
+                kept.append(c)
+                kept_sigs.append((uset, carries))
+        return kept
 
-    for c in pool:
-        uset = {m.champion_api for m in c.members if m.champion_api in ds.champions}
-        carries = {m.champion_api for m in c.members if (m.is_carry or m.items) and m.champion_api in ds.champions}
-        if not carries:
-            carries = set(list(uset)[:3])
-        is_dup = False
-        for ku, kc in kept_sigs:
-            inter = len(uset & ku)
-            union = max(1, len(uset | ku))
-            carry_overlap = bool(carries & kc)
-            # Overlap >= 5 units (or >= 58% Jaccard with shared carry) -> duplicate archetype!
-            if (inter >= 5 and carry_overlap) or (inter / union >= 0.58 and carry_overlap):
-                is_dup = True
-                break
-        if not is_dup:
-            kept.append(c)
-            kept_sigs.append((uset, carries))
-
-    # Deduplicate hero augments by hero carry
-    seen_hero: Set[str] = set()
-    uniq_hero: List[TeamComp] = []
-    for c in hero_augs:
-        key = c.name.split("】")[0] if "】" in c.name else c.name
-        if key not in seen_hero:
-            seen_hero.add(key)
-            uniq_hero.append(c)
-
-    return kept, uniq_hero
+    return _dedup_list(hot_pool), _dedup_list(niche_pool)
 
 
 class TierBoardDialog(QWidget):
@@ -127,6 +131,7 @@ class TierBoardDialog(QWidget):
         self._aug_rarity_filter = 0  # 0=all, 1=silver, 2=gold, 3=prismatic
 
         self.main_comps, self.hero_comps = deduplicate_comps_for_board(self.all_comps, self.ds)
+        self.live_spotlights = build_live_sleeper_spotlights(self.ds, self.live_stats, self.all_comps)
 
         self.setWindowFlags(
             Qt.WindowType.Tool
@@ -175,10 +180,11 @@ class TierBoardDialog(QWidget):
         title.setStyleSheet("color: #FFE58F; font-size: 16px; font-weight: 800; border: none; background: transparent;")
         hdr.addWidget(title)
 
+        upd_tag = self.live_stats.pc_updated_at or self.live_stats.updated_at or ""
         meta_lbl = QLabel(
-            f"40,000+ High-Elo Matches · {len(self.main_comps)} Unique Comps"
+            f"Live High-Elo Meta ({upd_tag}) · {len(self.main_comps)} Unique Comps"
             if is_en()
-            else f"4万局钻一~王者大数据 · {len(self.main_comps)} 套去重主流 + {len(SLEEPER_SPOTLIGHTS)} 套冷门/专属"
+            else f"实时滚动大数据{(' · 更新于 ' + upd_tag) if upd_tag else ''} · {len(self.main_comps)} 套主流 + {len(self.live_spotlights)} 条实时黑马"
         )
         meta_lbl.setStyleSheet("color: #8CA6BE; font-size: 11px; border: none; background: transparent;")
         hdr.addWidget(meta_lbl)
@@ -198,6 +204,32 @@ class TierBoardDialog(QWidget):
         btn_close.clicked.connect(self.close)
         hdr.addWidget(btn_close)
         lay.addLayout(hdr)
+
+        # --- Live Daily Pro Meta / Hotfix Banner (hot-reloaded from meta_live_guides.json) ---
+        hf = getattr(self.live_stats, "hotfix_guides", None) or {}
+        banner_txt = str(hf.get("summary_banner") or "").strip() if isinstance(hf, dict) else ""
+        if banner_txt:
+            b_frame = QFrame()
+            b_frame.setStyleSheet(
+                "QFrame { background: rgba(58, 38, 16, 225); border: 1px solid #E2A948; border-radius: 6px; }"
+            )
+            bh = QHBoxLayout(b_frame)
+            bh.setContentsMargins(10, 6, 10, 6)
+            bh.setSpacing(8)
+            blbl = QLabel(banner_txt)
+            blbl.setWordWrap(True)
+            blbl.setStyleSheet("color: #FFF0C4; font-size: 12px; font-weight: 700; border: none; background: transparent;")
+            bh.addWidget(blbl, 1)
+            btn_go_pro = QPushButton("高手速报 / 避坑 →" if not is_en() else "Pro Meta →")
+            btn_go_pro.setFixedHeight(24)
+            btn_go_pro.setStyleSheet(
+                "QPushButton { background: rgba(145, 76, 24, 235); border: 1px solid #FFBD66; border-radius: 4px; "
+                "color: #FFF8E6; font-size: 11px; font-weight: 800; padding: 0 9px; }"
+                "QPushButton:hover { background: rgba(182, 96, 30, 245); }"
+            )
+            btn_go_pro.clicked.connect(lambda: (self.tabs.setCurrentIndex(0), self._set_comp_mode("sleeper")))
+            bh.addWidget(btn_go_pro)
+            lay.addWidget(b_frame)
 
         # --- Main Tabs ---
         self.tabs = QTabWidget()
@@ -230,7 +262,7 @@ class TierBoardDialog(QWidget):
         self._mode_btns: Dict[str, QPushButton] = {}
         mode_items = [
             ("main", "🏆 主流热门榜" if not is_en() else "🏆 Meta Comps"),
-            ("sleeper", "🔥 冷门强势 && 专属海克斯" if not is_en() else "🔥 Sleepers && Hero Augs"),
+            ("sleeper", "🔥 高手速报 && 冷门专属" if not is_en() else "🔥 Pro Meta && Sleepers"),
             ("all", "📋 全部去重" if not is_en() else "📋 All Unique"),
         ]
         for mk, ml in mode_items:
@@ -360,26 +392,47 @@ class TierBoardDialog(QWidget):
         self._rebuild_aug_board()
 
     def _find_comp_by_hint(self, hint: str) -> Optional[TeamComp]:
+        if not hint:
+            return None
         for c in self.all_comps:
             if hint in c.name:
                 return c
+        # Fallback: match member champion display name (e.g. 莎弥拉 / 贾克斯 / 娑娜)
+        for c in self.main_comps + self.all_comps:
+            for m in c.members:
+                ch = self.ds.champions.get(m.champion_api)
+                if ch and (hint == ch.display_name or hint in ch.display_name):
+                    return c
         return None
 
     def _make_spotlight_card(self, sp: Dict[str, str]) -> QFrame:
+        tag_str = str(sp.get("tag") or "")
+        is_warn = "避坑" in tag_str or "⚠" in tag_str
         box = QFrame()
-        box.setStyleSheet(
-            "QFrame { background: rgba(34, 28, 18, 228); border: 1px solid #D9A84E; border-radius: 7px; }"
-        )
+        if is_warn:
+            box.setStyleSheet(
+                "QFrame { background: rgba(54, 20, 24, 232); border: 1px solid #E06C60; border-radius: 7px; }"
+            )
+        else:
+            box.setStyleSheet(
+                "QFrame { background: rgba(34, 28, 18, 228); border: 1px solid #D9A84E; border-radius: 7px; }"
+            )
         v = QVBoxLayout(box)
         v.setContentsMargins(12, 9, 12, 9)
         v.setSpacing(5)
 
         top = QHBoxLayout()
-        tag = QLabel(sp["tag"])
-        tag.setStyleSheet(
-            "background: rgba(155, 62, 22, 235); border: 1px solid #FF9A4D; border-radius: 4px; "
-            "color: #FFF2D6; font-size: 11px; font-weight: 800; padding: 2px 7px;"
-        )
+        tag = QLabel(tag_str)
+        if is_warn:
+            tag.setStyleSheet(
+                "background: rgba(168, 38, 42, 240); border: 1px solid #FF8A80; border-radius: 4px; "
+                "color: #FFF0F0; font-size: 11px; font-weight: 800; padding: 2px 7px;"
+            )
+        else:
+            tag.setStyleSheet(
+                "background: rgba(155, 62, 22, 235); border: 1px solid #FF9A4D; border-radius: 4px; "
+                "color: #FFF2D6; font-size: 11px; font-weight: 800; padding: 2px 7px;"
+            )
         top.addWidget(tag)
 
         ttl = QLabel(sp["title"])
@@ -557,7 +610,7 @@ class TierBoardDialog(QWidget):
             sec_sp = QLabel("🔥 版本冷门强势 & 神器战神 & 高胜率专属强化（实测大数据精选）")
             sec_sp.setStyleSheet("color: #FFAE66; font-size: 13px; font-weight: 800; border: none; background: transparent;")
             matched_sp = [
-                sp for sp in SLEEPER_SPOTLIGHTS
+                sp for sp in self.live_spotlights
                 if not kws or all(kw in f"{sp['title']} {sp['precondition']} {sp['guide']} {sp['stats']}".lower() for kw in kws)
             ]
             if matched_sp:
@@ -612,7 +665,7 @@ class TierBoardDialog(QWidget):
                 continue
             if self._aug_rarity_filter and a.tier != self._aug_rarity_filter:
                 continue
-            st = self.live_stats.augments_by_name.get(a.name) or self.live_stats.augments_by_name.get(base)
+            st = lookup_live_augment_stat(a, self.live_stats)
             if not st or st.samples < 20:
                 continue
             if self._aug_tier_filter != "全部" and st.tier != self._aug_tier_filter:

@@ -1,5 +1,14 @@
 # Changelog / 更新日志
 
+## v1.2.0 (2026-12-13)
+
+- Switched to hourly live-rolling PC TFT high-elo stats with instant cache startup, silent 60-minute background auto-refresh, and automatic GitHub Release update notification.
+- Added zero-reinstall daily meta hot-reload (`meta_live_guides.json` via jsDelivr CDN + GitHub Raw) for post-hotfix tier calibration, BIS item overrides, newly emerged comps, pitfall warnings, and a live banner on the Tier Board.
+- Removed stale Tencent curated comp lineups completely across the Top-Left hub, Tier Board, Item Search, and Emblem Chart; merged all sources into a unified, zero-duplicate 3-tab list (`热门榜 / 冷门专属 / 我的`) and fixed false 3-star badges on 4-cost and 5-cost carries.
+- Added live per-comp recommended augments and automatic backfill for augments missing from `hex.js` (including `珠光莲花 I / II` and 20+ localized aliases), plus strict Roman-numeral (`I / II / III`) OCR disambiguation.
+- Upgraded `Ctrl+5` screen scan to read the right-side Champion Inspector panel and top Encounter banner (e.g. `顶流明星`).
+- Simplified the usage reminder dialog bottom bar to a single `下次再说` button.
+
 ## v1.1.0 (2026-12-11)
 
 - Fixed false-positive floating Augment/Artifact badges via triple guard: strict horizontal multi-card alignment validation (rejects personal left / enemy right vertical Augment drawers and tooltips), automatic pause while any popup dialog is open, and real-time black-out masking of our own overlay panels before OCR.

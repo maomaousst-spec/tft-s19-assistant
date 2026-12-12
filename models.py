@@ -180,6 +180,8 @@ class TeamComp:
     pick_rate: Optional[float] = None     # 0..100 (% of lobby boards / matches)
     sort_score: float = 0.0
     tags: List[str] = field(default_factory=list)
+    is_niche_override: bool = False
+    is_hot_override: bool = False
 
 
 @dataclass

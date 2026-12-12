@@ -209,7 +209,7 @@ class CompRowWidget(QFrame):
         self.is_fav = is_fav
         self.is_selected = is_selected
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        has_sub = bool(reason_text or comp.avg_rank is not None)
+        has_sub = bool(reason_text or comp.avg_rank is not None or comp.source == "每日速报")
         self.setFixedHeight(40 if has_sub else 31)
         self._apply_style(False)
 
@@ -230,12 +230,6 @@ class CompRowWidget(QFrame):
         mid = QVBoxLayout()
         mid.setContentsMargins(0, 0, 0, 0)
         mid.setSpacing(0)
-        prefix_map = {
-            "官方严选": "[Curated] " if is_en() else "【严选】",
-            "我的阵容": "[Custom] " if is_en() else "【我的】",
-            "表格导入": "[Sheet] " if is_en() else "【表格】",
-        }
-        prefix = prefix_map.get(comp.source, "[Meta] " if is_en() else "【大盘】")
         if is_en():
             # Build clean English title from top 2 carries when original name is Chinese
             en_title = comp.name if comp.name.isascii() else ""
@@ -245,10 +239,18 @@ class CompRowWidget(QFrame):
                     carries = [m.champion_api for m in comp.members[:2]]
                 from i18n import api_to_en_name
                 c_names = " & ".join(api_to_en_name(a, a) for a in carries)
-                en_title = f"{prefix}{c_names}"
+                en_prefix = "[Custom] " if comp.source == "我的阵容" else ("[Sheet] " if comp.source == "表格导入" else "")
+                en_title = f"{en_prefix}{c_names}"
             title_text = en_title
         else:
-            title_text = comp.name if comp.name.startswith("【") else f"{prefix}{comp.name}"
+            import re as _re
+            clean_nm = _re.sub(r"^【(?:大盘|严选|表格|我的)】\s*", "", comp.name or "").strip() or comp.name
+            if comp.source == "我的阵容":
+                title_text = f"[我的] {clean_nm}"
+            elif comp.source == "表格导入":
+                title_text = f"[表] {clean_nm}"
+            else:
+                title_text = clean_nm
         lbl_name = QLabel(title_text)
         lbl_name.setStyleSheet("color: #F4EFE3; font-size: 11px; font-weight: 600; background: transparent; border: none;")
         mid.addWidget(lbl_name)
@@ -268,6 +270,10 @@ class CompRowWidget(QFrame):
                 )
             )
             sub.setStyleSheet("color: #82CFFF; font-size: 9px; background: transparent; border: none;")
+            mid.addWidget(sub)
+        elif comp.source == "每日速报":
+            sub = QLabel("🔥 每日高手速报新增 · 实时核实" if not is_en() else "🔥 Daily Pro Meta Pick")
+            sub.setStyleSheet("color: #FFD27D; font-size: 9px; font-weight: 600; background: transparent; border: none;")
             mid.addWidget(sub)
         lay.addLayout(mid, 1)
 
@@ -345,7 +351,7 @@ class TopLeftHubWindow(QWidget):
         self._nav_open = True
         self._season_tag = "S19"
         self._fav_only = False
-        self._source_filter = "全部"
+        self._source_filter = "热门榜"
         self._ui_scale = 1.0
         self._tile_size = 40
         self._recommendations: Optional[List[CompRecommendation]] = None
@@ -540,15 +546,15 @@ class TopLeftHubWindow(QWidget):
         tb1.addWidget(self.btn_new_comp)
         cp_lay.addLayout(tb1)
 
-        # Toolbar row 2: Source filter pills + count label
+        # Toolbar row 2: Clean unified deduplicated tabs (热门榜 | 冷门/专属 | 我的) + count label
         tb2 = QHBoxLayout()
-        tb2.setSpacing(3)
+        tb2.setSpacing(4)
         self._src_btns: Dict[str, QPushButton] = {}
-        for label in ("全部", "官方严选", "胜率大盘", "表格导入", "我的阵容"):
+        for label in ("热门榜", "冷门/专属", "我的"):
             b = QPushButton(label)
             b.setFixedHeight(22)
-            b.setStyleSheet("font-size: 10px; padding: 1px 4px;")
-            b.setProperty("active", "true" if label == "全部" else "false")
+            b.setStyleSheet("font-size: 10px; padding: 1px 8px;")
+            b.setProperty("active", "true" if label == "热门榜" else "false")
             b.clicked.connect(lambda _=False, lv=label: self._set_source_filter(lv))
             tb2.addWidget(b)
             self._src_btns[label] = b
@@ -846,11 +852,9 @@ class TopLeftHubWindow(QWidget):
         if hasattr(self, "btn_tier_board"):
             self.btn_tier_board.setText("🏆 Full Tier Board" if is_en() else "🏆 阵容/海克斯大榜")
         src_keys = {
-            "全部": "src_all",
-            "官方严选": "src_official",
-            "胜率大盘": "src_meta",
-            "表格导入": "src_sheet",
-            "我的阵容": "src_mine",
+            "热门榜": "src_hot",
+            "冷门/专属": "src_niche",
+            "我的": "src_mine",
         }
         for k, b in self._src_btns.items():
             b.setText(t(src_keys.get(k, k)))
@@ -861,13 +865,21 @@ class TopLeftHubWindow(QWidget):
     def filtered_comps(self) -> List[TeamComp]:
         if not self.ds:
             return []
+        from data.live_stats import classify_comp_bucket
         keywords = [k.strip().lower() for k in self.search_input.text().split() if k.strip()]
         out: List[TeamComp] = []
         for c in self.all_comps:
             if self._fav_only and c.comp_id not in self.favorites:
                 continue
-            if self._source_filter != "全部" and c.source != self._source_filter:
-                continue
+            # When user types search keywords, search seamlessly across ALL deduplicated buckets!
+            if not keywords and not self._fav_only:
+                bucket = classify_comp_bucket(c)
+                if self._source_filter == "热门榜" and bucket != "hot":
+                    continue
+                elif self._source_filter == "冷门/专属" and bucket != "niche":
+                    continue
+                elif self._source_filter == "我的" and bucket != "mine" and c.source != "表格导入":
+                    continue
             if keywords:
                 haystack_parts = [c.name.lower(), c.source.lower(), c.tier.lower()]
                 for m in c.members:
@@ -883,6 +895,15 @@ class TopLeftHubWindow(QWidget):
                 if not all(kw in haystack for kw in keywords):
                     continue
             out.append(c)
+        if not keywords and not self._fav_only and self._source_filter == "冷门/专属":
+            tier_ord = {"SS": 0, "S": 1, "A": 2, "B": 3, "C": 4, "D": 5}
+            out.sort(
+                key=lambda c: (
+                    0 if c.avg_rank is not None else 1,
+                    tier_ord.get(c.tier, 4),
+                    c.avg_rank if c.avg_rank is not None else 9.0,
+                )
+            )
         return out
 
     def _rebuild_comp_list(self) -> None:

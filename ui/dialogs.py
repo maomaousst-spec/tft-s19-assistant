@@ -1533,12 +1533,9 @@ class SponsorDialog(QDialog):
         btn_row.setSpacing(8)
         if auto_triggered:
             btn_later = QPushButton("Later" if en else "下次再说")
-            btn_later.clicked.connect(self.reject)
-            btn_ok = QPushButton("Back to game (remind in 3h)" if en else "先去上分（3小时后再提醒）")
-            btn_ok.setProperty("active", "true")
-            btn_ok.clicked.connect(self.accept)
-            btn_row.addWidget(btn_later)
-            btn_row.addWidget(btn_ok, 1)
+            btn_later.setProperty("active", "true")
+            btn_later.clicked.connect(self.accept)
+            btn_row.addWidget(btn_later, 1)
         else:
             btn_close = QPushButton(t("close"))
             btn_close.setProperty("active", "true")

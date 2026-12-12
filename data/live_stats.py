@@ -9,6 +9,7 @@ Fetches openly served public S19 high-elo aggregate snapshots (zero auth require
 from __future__ import annotations
 
 import json
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -24,7 +25,12 @@ HEADERS = {
 
 MAOMI_JCC_CURRENT_URL = "https://api.maomitft.com/live/jcc/current.json"
 MAOMI_JCC_BASE_URL = "https://api.maomitft.com/live/jcc/"
+MAOMI_TFT_S19_LIVE_URL = "https://api.maomitft.com/live/output/tft_s19_pbe_preview_generation.json"
 MAOMI_TFT_S19_URL = "https://maomitft.com/data/s19/tft_s19_pbe_preview_generation.json"
+HOTFIX_GUIDES_URLS = (
+    "https://cdn.jsdelivr.net/gh/maomaousst-spec/tft-s19-assistant@main/meta_live_guides.json",
+    "https://raw.githubusercontent.com/maomaousst-spec/tft-s19-assistant/main/meta_live_guides.json",
+)
 
 
 @dataclass
@@ -72,6 +78,7 @@ class LiveUnitItemStat:
 @dataclass
 class LiveMetaStats:
     updated_at: str = ""
+    pc_updated_at: str = ""
     patch_label: str = ""
     record_count: int = 0
     pc_match_count: int = 0
@@ -79,6 +86,7 @@ class LiveMetaStats:
     items_by_name: Dict[str, LiveItemStat] = field(default_factory=dict)
     unit_items: Dict[str, Dict[str, LiveUnitItemStat]] = field(default_factory=dict)
     meta_comp_rows: List[Dict[str, Any]] = field(default_factory=list)
+    hotfix_guides: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_populated(self) -> bool:
@@ -178,11 +186,56 @@ def _compute_augment_tier(avg_p: float, best_raw_tier: str, samples: int) -> str
 class LiveMetaStatsFetcher:
     """Downloads, parses, and caches live S19 augment / item / unit-item stats."""
 
-    def __init__(self, base_dir: Path, cache_ttl_seconds: int = 7200) -> None:
+    def __init__(self, base_dir: Path, cache_ttl_seconds: int = 1800) -> None:
+        self.base_dir = base_dir
         self.cache_dir = base_dir / "cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.cache_file = self.cache_dir / "live_meta_stats.json"
         self.cache_ttl = cache_ttl_seconds
+
+    def _load_local_hotfix_guides(self) -> Dict[str, Any]:
+        candidates = [self.base_dir / "meta_live_guides.json"]
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.append(Path(meipass) / "meta_live_guides.json")
+        for p in candidates:
+            try:
+                if p.exists():
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("curated_guides"):
+                        return data
+            except Exception:
+                continue
+        return {}
+
+    @staticmethod
+    def _pick_newer_hotfix(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        da = a if isinstance(a, dict) and a.get("curated_guides") else {}
+        db = b if isinstance(b, dict) and b.get("curated_guides") else {}
+        if not da:
+            return db
+        if not db:
+            return da
+        return da if str(da.get("updated_at") or "") >= str(db.get("updated_at") or "") else db
+
+    def cache_age_seconds(self) -> float:
+        if not self.cache_file.exists():
+            return 1e9
+        try:
+            return max(0.0, time.time() - self.cache_file.stat().st_mtime)
+        except Exception:
+            return 1e9
+
+    def load_cached_only(self) -> Optional[LiveMetaStats]:
+        if not self.cache_file.exists():
+            return None
+        try:
+            raw = json.loads(self.cache_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("augments"):
+                return self._parse_payload(raw)
+        except Exception:
+            pass
+        return None
 
     def load(self, force_refresh: bool = False) -> LiveMetaStats:
         if not force_refresh and self.cache_file.exists():
@@ -325,13 +378,23 @@ class LiveMetaStatsFetcher:
         except Exception:
             pass
 
-        # 2. Fetch PC TFT S19 40,000-match per-unit item necessity & avg_rank
+        # 2. Fetch PC TFT S19 hourly live-rolling 40,000-match comps & per-unit item stats (fallback to static mirror)
         try:
-            rp = requests.get(MAOMI_TFT_S19_URL, headers=HEADERS, timeout=12)
-            if rp.status_code == 200:
-                pg = rp.json()
+            pg = None
+            for pc_url in (MAOMI_TFT_S19_LIVE_URL, MAOMI_TFT_S19_URL):
+                try:
+                    rp = requests.get(pc_url, headers=HEADERS, timeout=12)
+                    if rp.status_code == 200:
+                        pg = rp.json()
+                        break
+                except Exception:
+                    continue
+            if isinstance(pg, dict):
                 src_meta = pg.get("source_meta") or {}
                 out["pc_match_count"] = int(src_meta.get("sample_match_count") or 0)
+                pc_upd = str(src_meta.get("last_updated_at") or src_meta.get("window_end") or "")
+                if pc_upd:
+                    out["pc_updated_at"] = pc_upd[:16].replace("T", " ")
                 pc_patch = str(src_meta.get("patch") or "")
                 if pc_patch and pc_patch not in out["patch_label"]:
                     out["patch_label"] = f"{out['patch_label']}/{pc_patch}".strip("/")
@@ -375,11 +438,27 @@ class LiveMetaStatsFetcher:
         except Exception:
             pass
 
+        # 3. Fetch daily hot-reloadable Challenger/Bilibili meta guides JSON (zero-reinstall guide updates!)
+        local_hf = self._load_local_hotfix_guides()
+        remote_hf: Dict[str, Any] = {}
+        for hf_url in HOTFIX_GUIDES_URLS:
+            try:
+                rh = requests.get(hf_url, headers=HEADERS, timeout=5)
+                if rh.status_code == 200:
+                    parsed_hf = rh.json()
+                    if isinstance(parsed_hf, dict) and parsed_hf.get("curated_guides"):
+                        remote_hf = parsed_hf
+                        break
+            except Exception:
+                continue
+        out["hotfix_guides"] = self._pick_newer_hotfix(remote_hf, local_hf)
+
         return out
 
     def _parse_payload(self, raw: Dict[str, Any]) -> LiveMetaStats:
         stats = LiveMetaStats(
             updated_at=str(raw.get("updated_at") or ""),
+            pc_updated_at=str(raw.get("pc_updated_at") or ""),
             patch_label=str(raw.get("patch_label") or ""),
             record_count=int(raw.get("record_count") or 0),
             pc_match_count=int(raw.get("pc_match_count") or 0),
@@ -433,6 +512,10 @@ class LiveMetaStatsFetcher:
                 for iname, st in imap.items()
             }
         stats.meta_comp_rows = list(raw.get("meta_comp_rows") or [])
+        stats.hotfix_guides = self._pick_newer_hotfix(
+            raw.get("hotfix_guides"),
+            self._load_local_hotfix_guides(),
+        )
         return stats
 
 
@@ -463,7 +546,7 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
         pick_pct = round(count / total_meta_boards * 100.0, 1)
         raw_tier = str(row.get("tier") or "T2")
         # Composite meta tier balancing real winrate/avg AND pick-rate mainstream reliability!
-        if raw_tier == "Trap" or avg_rank >= 4.95:
+        if raw_tier == "Trap" or avg_rank >= 4.90:
             tier = "D"
         elif (avg_rank <= 4.32 and pick_pct >= 5.0) or (avg_rank <= 4.43 and pick_pct >= 7.5):
             tier = "SS"
@@ -471,10 +554,10 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
             tier = "S"
         elif avg_rank <= 4.58 and pick_pct >= 1.5:
             tier = "A"
-        elif avg_rank <= 4.82:
+        elif avg_rank < 4.72:
             tier = "B"
         else:
-            tier = tier_map.get(raw_tier, "C")
+            tier = "C"
 
         # Resolve units & trim low-frequency (<0.42) 10th-slot aggregate bloat (e.g. 8th 离子火花 拉克丝 0.35 on 7-Spark!)
         raw_units = row.get("units") or []
@@ -505,10 +588,7 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
             else:
                 unit_apis = unit_apis[:9]
 
-        # Inherit pro positioning, pets & early game from closest official curated comp when available
-        matched_off = _find_matching_official_comp([a for a, _ in unit_apis], ds)
-        off_by_api = {m.champion_api: m for m in matched_off.members} if matched_off else {}
-
+        # NOTE: Never inherit stale Tencent 官方严选 text, augments, or fake 3-star carry flags!
         # Top 3-4 units with highest avg_items get items displayed (carries + main tank)
         item_holders = sorted(
             unit_apis,
@@ -519,7 +599,6 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
 
         members: List[CompMember] = []
         for api, u in unit_apis[:10]:
-            om = off_by_api.get(api)
             items_list: List[str] = []
             locked_list: List[str] = []
             backup_list: List[str] = []
@@ -527,7 +606,6 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
             if api in holder_apis:
                 umap = u.get("items") or {}
                 if isinstance(umap, dict) and umap:
-                    # Sort by real play_rate descending (excluding tiny-sample noise)
                     ranked_eq = sorted(
                         umap.items(),
                         key=lambda kv: (float(kv[1].get("play_rate") or 0.0), -float(kv[1].get("avg_rank") or 5.0)),
@@ -543,21 +621,15 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
                         if float(st.get("play_rate") or 0.0) >= 0.65 or float(st.get("necessity") or 0.0) >= 0.28:
                             locked_list.append(e)
                     backup_list = [e for e, _ in resolved[3:6]]
-                elif om and om.items:
-                    items_list = list(om.items)
-                    locked_list = list(om.locked_items)
-                    backup_list = list(om.backup_items)
-
-            if om and not locked_list and om.locked_items:
-                locked_list = [x for x in om.locked_items if x in items_list]
 
             ch = ds.champions[api]
-            is_3 = bool(u.get("needs_3star")) or (bool(om and om.is_three_star)) or (bool(u.get("is_mc")) and ch.cost <= 2)
+            # STRICT 3-star rule: ONLY 1/2/3-cost reroll units can EVER have 3★ (never 4-cost or 5-cost!)
+            is_3 = (ch.cost <= 3) and (bool(u.get("needs_3star")) or (bool(u.get("is_mc")) and ch.cost <= 2))
             members.append(
                 CompMember(
                     champion_api=api,
-                    row=om.row if om else None,
-                    col=om.col if om else None,
+                    row=None,
+                    col=None,
                     items=items_list[:3],
                     locked_items=locked_list[:2],
                     backup_items=backup_list[:3],
@@ -568,33 +640,33 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
 
         _assign_auto_board_positions(members, ds)
         disp_name = str(row.get("display_name") or row.get("name") or f"S19体系{idx+1}").strip()
-        trap_tag = " [慎玩陷阱]" if raw_tier == "Trap" else ""
+        trap_tag = " [慎玩陷阱]" if (raw_tier == "Trap" or avg_rank >= 4.90) else ""
 
         comp_obj = TeamComp(
             comp_id=f"meta40k_{idx}_{disp_name}",
-            name=f"【大盘】{disp_name}{trap_tag}",
+            name=f"{disp_name}{trap_tag}",
             source="胜率大盘",
             tier=tier,
             members=sort_comp_members(members, ds),
-            early_members=list(matched_off.early_members) if matched_off else [],
-            mid_members=list(matched_off.mid_members) if matched_off else [],
-            board_pets=list(matched_off.board_pets) if matched_off else [],
-            augments_recomm=list(matched_off.augments_recomm) if matched_off else [],
-            augments_replace=list(matched_off.augments_replace) if matched_off else [],
-            equipment_order=list(matched_off.equipment_order) if matched_off else [],
-            location_info=matched_off.location_info if matched_off else "",
-            early_info=matched_off.early_info if matched_off else "",
-            d_time=matched_off.d_time if matched_off else "",
+            early_members=[],
+            mid_members=[],
+            board_pets=[],
+            augments_recomm=[],
+            augments_replace=[],
+            equipment_order=[],
+            location_info="",
+            early_info="",
+            d_time="",
             avg_rank=avg_rank,
             top4_rate=top4,
             win_rate=win,
             pick_rate=pick_pct,
             sample_count=count,
-            # Composite meta score: strong avg_rank + mainstream pick-rate weight (so proven 5-10% comps lead!)
-            sort_score=(4.70 - avg_rank) * 22.0 + min(14.0, pick_pct * 1.45),
+            # Composite meta score: prioritize real avg_rank + win rate while keeping mainstream pick-rate weight
+            sort_score=(4.70 - avg_rank) * 28.0 + (win - 12.0) * 0.25 + min(10.0, pick_pct * 1.15),
         )
         from data.comp_guides import enrich_comp_guidance
-        enrich_comp_guidance(comp_obj, ds)
+        enrich_comp_guidance(comp_obj, ds, live)
         comps.append(comp_obj)
 
     # Sort cleanly: SS -> S -> A -> B -> D (traps last), then composite (winrate + pick_rate) descending!
@@ -608,7 +680,12 @@ def rank_official_comps_by_meta(official_comps: List[Any], meta_comps: List[Any]
         return list(official_comps)
 
     meta_sets = [
-        (mc, {m.champion_api for m in mc.members}, {m.champion_api for m in mc.members if m.is_carry or m.items})
+        (
+            mc,
+            {m.champion_api for m in mc.members},
+            {m.champion_api for m in mc.members if m.is_carry},
+            {m.champion_api for m in mc.members if m.is_carry or len(m.items) >= 2},
+        )
         for mc in meta_comps
     ]
     tier_ord = {"SS": 0, "S": 1, "A": 2, "B": 3, "C": 4, "D": 5}
@@ -616,13 +693,21 @@ def rank_official_comps_by_meta(official_comps: List[Any], meta_comps: List[Any]
     for idx, oc in enumerate(official_comps):
         is_hero_aug = "强化专属" in oc.name
         oset = {m.champion_api for m in oc.members}
+        ocarries = {m.champion_api for m in oc.members if m.is_carry} or {
+            m.champion_api for m in oc.members if len(m.items) >= 2
+        }
         best_mc = None
         best_ov = 0.0
-        for mc, mset, mcarries in meta_sets:
-            if mcarries and not (oset & mcarries):
+        for mc, mset, m_primary_carries, m_all_carries in meta_sets:
+            # STRICT carry agreement: BOTH comps' actual carries must overlap (prevents e.g. 心之钢EZ
+            # with a 0-item splash Jhin from falsely stealing 古典乐·烬's SS winrate stats!)
+            primary_hits = len(ocarries & m_primary_carries)
+            if primary_hits == 0:
                 continue
-            ov = len(oset & mset) / max(1, len(oset | mset))
-            if len(oset & mset) >= 4 and ov > best_ov:
+            inter = len(oset & mset)
+            ov = inter / max(1, len(oset | mset))
+            # Require strong board overlap (>=5 shared & Jaccard>=0.48), or exact dual primary-carry match with >=4 shared
+            if ((inter >= 5 and ov >= 0.48) or (inter >= 4 and primary_hits >= 2)) and ov > best_ov:
                 best_ov = ov
                 best_mc = mc
         if best_mc is not None and not is_hero_aug:
@@ -636,7 +721,10 @@ def rank_official_comps_by_meta(official_comps: List[Any], meta_comps: List[Any]
             oc.tier = best_mc.tier
             meta_rank_key = (0, tier_ord.get(best_mc.tier, 3), -best_mc.sort_score, idx)
         elif not is_hero_aug:
-            meta_rank_key = (1, tier_ord.get(oc.tier, 2), -oc.sort_score, idx)
+            # Unplayed / niche official comps with zero match in Master+ 40k pool cannot claim SS/S/A!
+            if oc.tier in ("SS", "S", "A"):
+                oc.tier = "B"
+            meta_rank_key = (1, tier_ord.get(oc.tier, 3), -oc.sort_score, idx)
         else:
             # Hero-augment comps (强化专属) stay cleanly at bottom of Official tab unless searched
             meta_rank_key = (2, tier_ord.get(oc.tier, 3), -oc.sort_score, idx)
@@ -644,3 +732,486 @@ def rank_official_comps_by_meta(official_comps: List[Any], meta_comps: List[Any]
 
     scored.sort(key=lambda x: x[0])
     return [oc for _, oc in scored]
+
+
+# PC TFT (QQ hex.js) <-> Live High-Elo Snapshot (JCC/Maomi) Augment Name Aliases
+PC_TO_LIVE_AUG_ALIASES: Dict[str, str] = {
+    "C位的觉悟": "核心位的觉悟",
+    "Drop": "爆点 I",
+    "Drop II": "爆点 II",
+    "一二二三": "一，二，三",
+    "窃贼帮派": "秘法帮派",
+    "窃贼帮派 II": "秘法帮派 II",
+    "窃贼帮派 II+": "秘法帮派 II+",
+    "窃贼帮派 II++": "秘法帮派 II++",
+    "金字塔计划，等级3": "金字塔骗局，等级3",
+    "DD街区": "嘀嘀街区",
+    "DD街区+": "嘀嘀街区加强版",
+    "D个痛快！": "嘀个痛快！ I",
+    "D个痛快": "嘀个痛快！ I",
+    "8级D干的传说": "8级嘀干的传说",
+    "作弊代码II": "作弊码 II",
+    "作弊代码 II": "作弊码 II",
+    "声浪高涨，心跳合拍": "声浪高涨，心跳合拍！",
+    "来个好伙计": "来个好伙计！",
+    "五杀炫彩巡回+": "棱彩巡演：五杀乐队+",
+    "离子火花棱彩巡回+": "棱彩巡演：离子火花+",
+    "灵活": "灵活摇摆",
+    "羁绊天梯": "拼盘天梯",
+    "羁绊树": "纹章树",
+    "羁绊树+": "纹章树+",
+    "珠光莲花": "珠光莲花 I",
+    "莲华绽放 I": "珠光莲花 I",
+    "莲华绽放 II": "珠光莲花 II",
+    "透体莲花 I": "珠光莲花 I",
+    "透体莲花 II": "珠光莲花 II",
+    "水莲花 I": "珠光莲花 I",
+    "水莲花 II": "珠光莲花 II",
+}
+
+# Real S19 augments omitted from QQ hex.js: name -> (tier 1/2/3, en_name, zh_desc)
+MISSING_AUGMENT_METADATA: Dict[str, Tuple[int, str, str]] = {
+    "珠光莲花 I": (2, "Jeweled Lotus I", "你的队伍获得暴击几率和【技能暴击】（技能可以造成暴击）。"),
+    "珠光莲花 II": (3, "Jeweled Lotus II", "你的队伍获得高额暴击几率、暴击伤害和【技能暴击】（技能可以造成暴击）。"),
+    "大百宝袋": (2, "Big Grab Bag", "获得多件随机基础装备与金币，快速成型关键装备。"),
+    "蘑菇大礼包 II": (2, "Mushroom Bundle II", "获得免费刷新次数与额外资源（高分段样本偏弱，慎拿）。"),
+    "潘朵拉的装备 II": (2, "Pandoras Items II", "回合开始时备战席装备随机重铸，并额外获得装备。"),
+    "潘朵拉的装备 II++": (2, "Pandoras Items II++", "回合开始时备战席装备随机重铸，并额外获得多件装备。"),
+    "交给运气": (2, "Leave It To Chance", "随机收益型强化符文。"),
+    "获得28金币": (2, "Gain 28 Gold", "立刻获得28金币（纯经济起步）。"),
+    "投资策略 I": (2, "Investment Strategy I", "按金币利息为弈子提供永久生命值与攻击加成。"),
+}
+
+
+def lookup_live_augment_stat(aug, live_stats: Optional[LiveMetaStats]) -> Optional[LiveAugmentStat]:
+    """Unified PC <-> Live high-elo augment lookup used by OCR rating, comp guides, and Tier Board."""
+    if not live_stats or not live_stats.augments_by_name:
+        return None
+    import re as _re
+    amap = live_stats.augments_by_name
+    raw = str(getattr(aug, "name", aug) or "").strip()
+    if not raw:
+        return None
+    if raw in amap:
+        return amap[raw]
+    # 1. Explicit PC <-> Live alias mapping
+    aliased = PC_TO_LIVE_AUG_ALIASES.get(raw)
+    if aliased and aliased in amap:
+        return amap[aliased]
+    no_plus = raw.rstrip("+").strip()
+    if no_plus in amap:
+        return amap[no_plus]
+    aliased_np = PC_TO_LIVE_AUG_ALIASES.get(no_plus)
+    if aliased_np and aliased_np in amap:
+        return amap[aliased_np]
+    # 2. Punctuation-normalized exact match ("声浪高涨，心跳合拍" <-> "声浪高涨，心跳合拍！")
+    norm_raw = _re.sub(r"[\s,，!！?？·•:：]+", "", raw)
+    for k, v in amap.items():
+        if _re.sub(r"[\s,，!！?？·•:：]+", "", k) == norm_raw:
+            return v
+    # 3. Roman numeral variations ("电火花" tier 2 -> "电火花 II", "剑之工匠 II" -> "剑之工匠")
+    base = _re.sub(r"\s*(?:III|II|I|Ⅲ|Ⅱ|Ⅰ)$", "", no_plus).strip()
+    if base in amap:
+        return amap[base]
+    tier = int(getattr(aug, "tier", 0) or 0)
+    roman = {1: "I", 2: "II", 3: "III"}.get(tier, "")
+    if roman:
+        for cand in (f"{base} {roman}", f"{base}{roman}"):
+            if cand in amap:
+                return amap[cand]
+    # Also check base + I if no Roman suffix exists on aug
+    if not roman and f"{base} I" in amap:
+        return amap[f"{base} I"]
+    # 4. Single-character localization slip ("金鳞精萃" <-> "金鳞精粹", "8级D干的传说" <-> "8级嘀干的传说")
+    if len(base) >= 4:
+        for k, v in amap.items():
+            kb = _re.sub(r"\s*(?:III|II|I|\++)$", "", k).strip()
+            if len(kb) == len(base):
+                diffs = sum(1 for a_c, b_c in zip(base, kb) if a_c != b_c)
+                if diffs == 1:
+                    return v
+    return None
+
+
+def sync_missing_augments_from_live(ds, live_stats: Optional[LiveMetaStats]) -> int:
+    """Backfill real S19 augments missing from QQ hex.js (e.g. 珠光莲花 I / II, 大百宝袋) into ds.augments."""
+    if not ds or not live_stats or not live_stats.augments_by_name:
+        return 0
+    from models import Augment
+    import re as _re
+
+    # Collect all live augment names already matched by an existing PC ds.augment (prevents duplicates!)
+    covered_live: set = set()
+    existing_names: set = set()
+    for a in ds.augments.values():
+        existing_names.add(a.name)
+        st = lookup_live_augment_stat(a, live_stats)
+        if st:
+            covered_live.add(st.name)
+    # Also mark all alias targets as covered if their PC counterpart already exists
+    for pc_nm, lv_nm in PC_TO_LIVE_AUG_ALIASES.items():
+        if pc_nm in existing_names:
+            covered_live.add(lv_nm)
+
+    added = 0
+    for nm, st in live_stats.augments_by_name.items():
+        if nm in existing_names or nm in covered_live:
+            continue
+        # Only backfill real active S19 augments with meaningful high-elo sample volume (or known meta entries)
+        if st.samples < 80 and nm not in MISSING_AUGMENT_METADATA:
+            continue
+        meta = MISSING_AUGMENT_METADATA.get(nm)
+        if meta:
+            tier, en_name, desc = meta
+        else:
+            # Infer rarity tier cleanly from trailing Roman numeral / keywords
+            if nm.endswith("III") or "棱彩" in nm or "之冕" in nm:
+                tier = 3
+            elif nm.endswith("II") or nm.endswith("II+") or nm.endswith("II++"):
+                tier = 2
+            elif nm.endswith("I"):
+                tier = 1
+            else:
+                tier = 2
+            en_name = ""
+            desc = f"S19 实时高分段强化符文（{st.samples:,}场大师+实测 · 均排 {st.avg_placement:.2f} · 前四 {st.top4_rate:.1f}%）。"
+        safe_key = (
+            f"DA_{en_name.replace(' ', '')}"
+            if en_name
+            else "LIVE_AUG_" + _re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "_", nm).strip("_")
+        )
+        aug = Augment(
+            hex_id=safe_key,
+            api_name=safe_key,
+            name=nm,
+            tier=tier,
+            description=desc,
+            image_url="",
+        )
+        ds.augments[safe_key] = aug
+        existing_names.add(nm)
+        added += 1
+    return added
+
+
+def classify_comp_bucket(comp) -> str:
+    """Classify any canonical comp into one of 3 clean UI tabs: 'hot' | 'niche' | 'mine'."""
+    if comp.source == "我的阵容":
+        return "mine"
+    if getattr(comp, "is_niche_override", False):
+        return "niche"
+    if "强化专属" in (comp.name or ""):
+        return "niche"
+    if getattr(comp, "is_hot_override", False):
+        return "hot"
+    if comp.source in ("表格导入", "每日速报"):
+        return "hot"
+    # Unplayed comps without live 40k stats belong in niche, never hot!
+    if comp.avg_rank is None:
+        return "niche"
+    # Keep 热门榜 strictly focused on verified SS/S/A playable climbing comps (avg <= 4.55)
+    if comp.avg_rank > 4.55 or comp.tier in ("B", "C", "D"):
+        return "niche"
+    # Low-pick (<1.5%) niche comps belong in niche — EXCEPT ultra-strong S/SS capstones (e.g. 合奏·娑娜 3.17)
+    if comp.pick_rate is not None and comp.pick_rate < 1.5 and comp.avg_rank > 3.90:
+        return "niche"
+    return "hot"
+
+
+def _apply_daily_hotfix_meta(canonical: List[Any], ds, live_stats: Optional[LiveMetaStats]) -> List[Any]:
+    """Apply daily hotfix tier/item/demote corrections & inject brand-new 48h comps from meta_live_guides.json."""
+    hf = getattr(live_stats, "hotfix_guides", None) if live_stats else None
+    if not isinstance(hf, dict):
+        return []
+
+    from data.official_fetcher import _assign_auto_board_positions, sort_comp_members
+    from models import CompMember, TeamComp
+
+    eq_by_cn = {eq.name: eq.api_name for eq in ds.equips.values() if eq.is_show}
+    champ_by_cn = {ch.display_name: ch.api_name for ch in ds.champions.values()}
+
+    def _resolve_eq(nm: str) -> Optional[str]:
+        if nm in eq_by_cn:
+            return eq_by_cn[nm]
+        for k, v in eq_by_cn.items():
+            if nm in k or k in nm:
+                return v
+        return None
+
+    # 1. Apply daily meta_overrides (tier calibration, sort bonus, BIS item overrides, niche demotion)
+    overrides = hf.get("meta_overrides") or []
+    for comp in canonical:
+        unames = {ds.champions[m.champion_api].display_name for m in comp.members if m.champion_api in ds.champions}
+        for ov in overrides:
+            req = ov.get("units") or []
+            if not req or not all(u in unames for u in req):
+                continue
+            excl = ov.get("exclude_units") or []
+            if any(eu in unames for eu in excl):
+                continue
+            if ov.get("tier"):
+                comp.tier = str(ov["tier"]).upper()
+            if ov.get("sort_bonus") is not None:
+                comp.sort_score = float(comp.sort_score or 0.0) + float(ov["sort_bonus"])
+            if ov.get("demote_to_niche"):
+                comp.is_niche_override = True
+            if ov.get("promote_to_hot"):
+                comp.is_hot_override = True
+            item_ov = ov.get("item_overrides") or {}
+            if isinstance(item_ov, dict) and item_ov:
+                for m in comp.members:
+                    ch = ds.champions.get(m.champion_api)
+                    if not ch or ch.display_name not in item_ov:
+                        continue
+                    new_eqs = [e for e in (_resolve_eq(x) for x in item_ov[ch.display_name]) if e]
+                    if new_eqs:
+                        m.items = new_eqs[:3]
+                        m.is_carry = True
+            break
+
+    # 2. Build daily_injected_comps (brand-new 48h hotfix comps not yet split out in 40k sliding stats!)
+    injected: List[TeamComp] = []
+    for idx, raw_c in enumerate(hf.get("daily_injected_comps") or []):
+        name = str(raw_c.get("name") or "").strip()
+        if not name:
+            continue
+        members: List[CompMember] = []
+        seen_u = set()
+        for u_spec in raw_c.get("members") or []:
+            uname = str(u_spec.get("name") or "").strip()
+            api = champ_by_cn.get(uname)
+            if not api or api in seen_u:
+                continue
+            seen_u.add(api)
+            ch = ds.champions[api]
+            eqs = [e for e in (_resolve_eq(x) for x in (u_spec.get("items") or [])) if e]
+            is_3 = bool(u_spec.get("three_star")) and ch.cost <= 3
+            members.append(
+                CompMember(
+                    champion_api=api,
+                    items=eqs[:3],
+                    locked_items=eqs[:1] if u_spec.get("lock_first") and eqs else [],
+                    is_three_star=is_3,
+                    is_carry=bool(u_spec.get("carry")) or len(eqs) >= 2,
+                )
+            )
+        if len(members) < 5:
+            continue
+        _assign_auto_board_positions(members, ds)
+        tier = str(raw_c.get("tier") or "S").upper()
+        avg_r = float(raw_c["avg_rank"]) if raw_c.get("avg_rank") is not None else None
+        top4_r = float(raw_c["top4_rate"]) if raw_c.get("top4_rate") is not None else None
+        win_r = float(raw_c["win_rate"]) if raw_c.get("win_rate") is not None else None
+        samp_n = int(raw_c["sample_count"]) if raw_c.get("sample_count") is not None else None
+        sort_sc = float(raw_c.get("sort_score") or 18.0)
+
+        # Optional live signature-augment binding (e.g. 凯南专属「他是电 他是光」 auto-updates live stats!)
+        sig_aug_nm = str(raw_c.get("signature_augment") or "").strip()
+        if sig_aug_nm and live_stats:
+            st = lookup_live_augment_stat(sig_aug_nm, live_stats)
+            if st:
+                tier = st.tier
+                avg_r = st.avg_placement
+                top4_r = st.top4_rate
+                win_r = st.win_rate
+                samp_n = st.samples
+                sort_sc = (4.70 - st.avg_placement) * 28.0 + (st.win_rate - 12.0) * 0.25
+
+        # Resolve signature_augment + curated augments list into augments_recomm
+        aug_by_nm = {a.name: a.api_name for a in ds.augments.values()}
+        inj_augs: List[str] = []
+        if sig_aug_nm and sig_aug_nm in aug_by_nm:
+            inj_augs.append(aug_by_nm[sig_aug_nm])
+        for anm in raw_c.get("augments") or []:
+            api_a = aug_by_nm.get(str(anm).strip())
+            if api_a and api_a not in inj_augs:
+                inj_augs.append(api_a)
+
+        injected.append(
+            TeamComp(
+                comp_id=f"daily_hotfix_{idx}_{name}",
+                name=name,
+                source="每日速报",
+                tier=tier,
+                members=sort_comp_members(members, ds),
+                augments_recomm=inj_augs[:6],
+                early_info=str(raw_c.get("early_info") or ""),
+                d_time=str(raw_c.get("d_time") or ""),
+                location_info=str(raw_c.get("location_info") or ""),
+                opening_note=str(raw_c.get("opening_note") or ""),
+                avg_rank=avg_r,
+                top4_rate=top4_r,
+                win_rate=win_r,
+                pick_rate=float(raw_c["pick_rate"]) if raw_c.get("pick_rate") is not None else None,
+                sample_count=samp_n,
+                sort_score=sort_sc,
+                is_niche_override=bool(raw_c.get("niche")),
+                is_hot_override=bool(raw_c.get("hot")),
+            )
+        )
+    return injected
+
+
+def audit_hero_augment_comps(official_comps: List[Any], ds, live_stats: Optional[LiveMetaStats]) -> None:
+    """Dynamically calibrate every Hero-Augment comp (强化专属) using live Master+ augment stats!
+
+    Replaces Tencent's stale hardcoded 'A' rating with real live SS/S/A/B/C/D + avg/top4/win/samples,
+    so e.g. 凯南强化专属 (3.21 / 71.7%) rises to SS while 伊莉丝齿痕 (6.29 / 19.7%) is flagged D trap.
+    """
+    if not live_stats or not live_stats.is_populated:
+        return
+    import re as _re
+    for comp in official_comps:
+        if "强化专属" not in (comp.name or ""):
+            continue
+        sig_aug = None
+        # 1. Check first recommended augment (always the signature hero/trait augment in official data)
+        for aid in comp.augments_recomm[:2]:
+            a = ds.augments.get(aid)
+            if a:
+                st = lookup_live_augment_stat(a, live_stats)
+                if st:
+                    sig_aug = (a.name, st)
+                    break
+        # 2. Fallback: extract first 符文[...] from opening_note
+        if sig_aug is None and comp.opening_note:
+            for m_nm in _re.findall(r"符文\[([^\]]+)\]", comp.opening_note):
+                st = lookup_live_augment_stat(m_nm, live_stats)
+                if st:
+                    sig_aug = (m_nm, st)
+                    break
+        if sig_aug is None:
+            continue
+        aname, st = sig_aug
+        comp.tier = st.tier
+        comp.avg_rank = st.avg_placement
+        comp.top4_rate = st.top4_rate
+        comp.win_rate = st.win_rate
+        comp.sample_count = st.samples
+        comp.sort_score = (4.70 - st.avg_placement) * 28.0 + (st.win_rate - 12.0) * 0.25
+        # Keep clean display name without piling duplicate tags
+        clean_nm = _re.sub(r"\s*\[(?:版本陷阱|慎玩陷阱|神级专属)\]$", "", comp.name).strip()
+        if st.avg_placement >= 4.95:
+            comp.name = f"{clean_nm} [版本陷阱]"
+            comp.opening_note = (
+                f"⚠️【实时监测陷阱】核心专属「{aname}」当前均排 {st.avg_placement:.2f} · 前四仅 {st.top4_rate:.1f}%（{st.samples}场），版本偏弱慎拿！"
+            )
+        elif st.tier in ("SS", "S"):
+            comp.name = clean_nm
+            comp.opening_note = (
+                f"🔥【实时监测神级专属】刷到「{aname}」直接拿！当前均排 {st.avg_placement:.2f} · 前四 {st.top4_rate:.1f}% · 吃鸡 {st.win_rate:.1f}%（{st.samples}场）！"
+            )
+        else:
+            comp.name = clean_nm
+            comp.opening_note = (
+                f"核心专属「{aname}」当前实测均排 {st.avg_placement:.2f} · 前四 {st.top4_rate:.1f}%（{st.samples}场），装备对口无同行可偷分。"
+            )
+
+
+def _fuse_comp_metadata(dst, src, tag_sheet: bool = False) -> None:
+    """Merge rich auxiliary fields from a duplicate official/sheet comp into the canonical comp."""
+    if not dst.guide_url and src.guide_url:
+        dst.guide_url = src.guide_url
+    if not dst.early_members and src.early_members:
+        dst.early_members = list(src.early_members)
+    if not dst.mid_members and src.mid_members:
+        dst.mid_members = list(src.mid_members)
+    if not dst.board_pets and src.board_pets:
+        dst.board_pets = list(src.board_pets)
+    if not dst.equipment_order and src.equipment_order:
+        dst.equipment_order = list(src.equipment_order)
+    if not dst.augments_recomm and src.augments_recomm:
+        dst.augments_recomm = list(src.augments_recomm)
+    if not dst.augments_replace and src.augments_replace:
+        dst.augments_replace = list(src.augments_replace)
+    if tag_sheet:
+        # Preserve user's imported weekly sheet note & mark cleanly without spawning a duplicate row
+        if src.opening_note and len(src.opening_note.strip()) >= 8:
+            dst.opening_note = src.opening_note.strip()
+        if src.early_info and not dst.early_info:
+            dst.early_info = src.early_info
+        if src.d_time and not dst.d_time:
+            dst.d_time = src.d_time
+        if "[表]" not in dst.name:
+            dst.name = f"{dst.name} [表]"
+
+
+def merge_and_deduplicate_comps(
+    meta_comps: List[Any],
+    official_comps: List[Any],
+    sheet_comps: List[Any],
+    custom_comps: List[Any],
+    ds,
+    live_stats: Optional[LiveMetaStats],
+) -> List[Any]:
+    """Fuse Meta-40K + Official + Imported Sheet into ONE zero-duplicate canonical comp list!
+
+    - Every Meta-40K comp keeps live hourly stats & absorbs matching Official / Sheet metadata.
+    - All Hero-Augment comps (强化专属) are dynamically live-audited against real Master+ augment stats.
+    - Unique Sheet comps & user Custom comps are always preserved cleanly.
+    """
+    import copy as _copy
+    tier_ord = {"SS": 0, "S": 1, "A": 2, "B": 3, "C": 4, "D": 5}
+
+    off_work = [_copy.deepcopy(c) for c in (official_comps or [])]
+    audit_hero_augment_comps(off_work, ds, live_stats)
+
+    canonical: List[Any] = list(meta_comps or [])
+    canon_sigs: List[Tuple[set, set, set]] = []
+    for c in canonical:
+        uset = {m.champion_api for m in c.members if m.champion_api in ds.champions}
+        p_carries = {m.champion_api for m in c.members if m.is_carry and m.champion_api in ds.champions}
+        a_carries = {m.champion_api for m in c.members if (m.is_carry or m.items) and m.champion_api in ds.champions}
+        canon_sigs.append((uset, p_carries or a_carries, a_carries or uset))
+
+    def _find_canonical_match(cand) -> Optional[Any]:
+        cset = {m.champion_api for m in cand.members if m.champion_api in ds.champions}
+        cp = {m.champion_api for m in cand.members if m.is_carry and m.champion_api in ds.champions}
+        ca = {m.champion_api for m in cand.members if (m.is_carry or m.items) and m.champion_api in ds.champions}
+        c_carries = cp or ca
+        best_c = None
+        best_score = 0.0
+        for dst, (uset, up, ua) in zip(canonical, canon_sigs):
+            if "强化专属" in (dst.name or ""):
+                continue
+            inter = len(cset & uset)
+            ov = inter / max(1, len(cset | uset))
+            p_hit = len(c_carries & up)
+            a_hit = len(ca & ua)
+            # Duplicate archetype when: strong board overlap with carry match, OR exact dual-carry match
+            is_match = (
+                (inter >= 5 and ov >= 0.45 and (p_hit >= 1 or a_hit >= 2))
+                or (inter >= 4 and ov >= 0.35 and (p_hit >= 2 or (p_hit >= 1 and a_hit >= 2)))
+                or (ov >= 0.62 and a_hit >= 1)
+            )
+            if is_match and (ov + p_hit * 0.15) > best_score:
+                best_score = ov + p_hit * 0.15
+                best_c = dst
+        return best_c
+
+    # 1. Fuse imported weekly sheet comps into canonical entries (only keep genuinely new ones as separate rows!)
+    unique_sheets: List[Any] = []
+    for sc in (sheet_comps or []):
+        sc_copy = _copy.deepcopy(sc)
+        hit = _find_canonical_match(sc_copy)
+        if hit is not None:
+            _fuse_comp_metadata(hit, sc_copy, tag_sheet=True)
+        else:
+            unique_sheets.append(sc_copy)
+
+    # 2. ZERO Tencent 官方严选 comps! Comps come purely from:
+    #    40k Live Master+ PC stats + Daily UP主 Hotfix Feed + User Weekly Sheet + User Custom Comps.
+    # 3. Apply daily hotfix overrides (tier calibration, BIS item overrides, promote/demote) & inject 48h new comps!
+    daily_injected = _apply_daily_hotfix_meta(canonical, ds, live_stats)
+    canonical_plus = canonical + daily_injected
+    canonical_plus.sort(
+        key=lambda c: (
+            tier_ord.get(c.tier, 4),
+            -float(c.sort_score or 0.0),
+            c.avg_rank if c.avg_rank is not None else 4.35,
+        )
+    )
+
+    # Final unified ordering: Custom comps -> Unique sheet comps -> Live+Daily-calibrated Meta comps
+    merged = list(custom_comps or []) + unique_sheets + canonical_plus
+    return merged

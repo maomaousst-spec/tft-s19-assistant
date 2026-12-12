@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from data.live_stats import LiveMetaStats
+from data.live_stats import LiveMetaStats, lookup_live_augment_stat
 from data.official_fetcher import _parse_int
 from models import Augment, Champion, Equip, SeasonDataset, TeamComp, Trait
 
@@ -68,6 +68,8 @@ class ScreenAnalysisResult:
     detected_items: List[SpecialItemAnalysis] = field(default_factory=list)
     detected_traits: List[Trait] = field(default_factory=list)
     detected_champions: List[Champion] = field(default_factory=list)
+    inspected_champion: Optional[Champion] = None  # Right-side inspected unit (e.g. 顶流明星 5-cost Zeri)
+    detected_encounter: str = ""                   # Top encounter banner (e.g. 顶流明星)
     recommended_comps: List[CompRecommendation] = field(default_factory=list)
     raw_texts: List[str] = field(default_factory=list)
     error: str = ""
@@ -264,34 +266,7 @@ class S19RatingEngine:
         return "战力"
 
     def _lookup_live_augment(self, aug: Augment):
-        amap = self.live_stats.augments_by_name
-        if not amap:
-            return None
-        raw = aug.name.strip()
-        if raw in amap:
-            return amap[raw]
-        no_plus = raw.rstrip("+").strip()
-        if no_plus in amap:
-            return amap[no_plus]
-        # Strip trailing Roman numeral ("剑之工匠 II" -> "剑之工匠")
-        base = re.sub(r"\s*(?:III|II|I|Ⅲ|Ⅱ|Ⅰ)$", "", no_plus).strip()
-        if base in amap:
-            return amap[base]
-        # Add Roman numeral matching augment tier ("电火花" tier 2 -> "电火花 II")
-        roman = {1: "I", 2: "II", 3: "III"}.get(aug.tier, "")
-        if roman:
-            for cand in (f"{base} {roman}", f"{base}{roman}"):
-                if cand in amap:
-                    return amap[cand]
-        # High-similarity single-character localization variant ("金鳞精萃" <-> "金鳞精粹", "8级D干的传说" <-> "8级嘀干的传说")
-        if len(base) >= 4:
-            for k, v in amap.items():
-                kb = re.sub(r"\s*(?:III|II|I|\++)$", "", k).strip()
-                if len(kb) == len(base):
-                    diffs = sum(1 for a, b in zip(base, kb) if a != b)
-                    if diffs == 1:
-                        return v
-        return None
+        return lookup_live_augment_stat(aug, self.live_stats)
 
     def rate_augment(
         self,
@@ -594,12 +569,15 @@ class S19RatingEngine:
         items: Sequence[SpecialItemAnalysis],
         traits: Sequence[Trait],
         champions: Sequence[Champion],
+        inspected_champion: Optional[Champion] = None,
     ) -> List[CompRecommendation]:
-        """Rank all loaded S19 comps based on screen-detected traits, champions, augments, and items."""
+        """Rank all loaded S19 comps based on screen-detected traits, champions, augments, items, and inspected unit."""
         trait_ids = {t.api_name for t in traits}
         trait_names = {t.api_name: t.name for t in traits}
         champ_apis = {c.api_name for c in champions}
         champ_names = {c.api_name: c.display_name for c in champions}
+        inspected_api = inspected_champion.api_name if inspected_champion else ""
+        inspected_tids = set(inspected_champion.all_trait_ids) if inspected_champion else set()
         aug_ids = {a.augment.api_name for a in augments} | {a.augment.hex_id for a in augments}
         aug_by_id = {}
         for a in augments:
@@ -616,6 +594,22 @@ class S19RatingEngine:
         for comp in self.all_comps:
             score = tier_bonus.get(comp.tier, 0.0)
             reasons: List[str] = []
+
+            # 0. Inspected core champion (e.g. right-clicked 顶流明星 5-cost Zeri on bench!) -> top priority!
+            if inspected_api:
+                comp_apis = {m.champion_api for m in comp.members}
+                if inspected_api in comp_apis:
+                    score += 48.0
+                    reasons.append(f"🌟 锁定核心:{inspected_champion.display_name}")
+                elif inspected_tids:
+                    shared_cnt = sum(
+                        1 for m in comp.members
+                        if self.ds.champions.get(m.champion_api)
+                        and (set(self.ds.champions[m.champion_api].all_trait_ids) & inspected_tids)
+                    )
+                    if shared_cnt >= 2:
+                        score += 20.0 + shared_cnt * 3.0
+                        reasons.append(f"适配核心:{inspected_champion.display_name}羁绊")
 
             # 1. Augment match
             hit_augs = [
@@ -684,35 +678,60 @@ class S19RatingEngine:
 
 
 def _clean_ocr_text(s: str) -> str:
-    return re.sub(r"[\s·•【】\[\]()（）:：\-—_+/\\|,.，。!！?？]+", "", str(s or "")).lower()
+    txt = str(s or "")
+    # Normalize Unicode Roman numerals so 珠光莲花Ⅱ / 珠光莲花Ⅰ match 珠光莲花 II / I cleanly
+    txt = (
+        txt.replace("Ⅲ", "iii").replace("ⅲ", "iii")
+        .replace("Ⅱ", "ii").replace("ⅱ", "ii")
+        .replace("Ⅰ", "i").replace("ⅰ", "i")
+    )
+    txt = re.sub(r"[\s·•【】\[\]()（）:：\-—_+/\\|,.，。!！?？]+", "", txt).lower()
+    # Normalize common RapidOCR slips on trailing Roman numerals after CJK (e.g. 珠光莲花11 -> 珠光莲花ii, 珠光莲花1 -> 珠光莲花i)
+    txt = re.sub(r"(?<=[\u4e00-\u9fff])(?:111|lll)$", "iii", txt)
+    txt = re.sub(r"(?<=[\u4e00-\u9fff])(?:11|ll|2)$", "ii", txt)
+    txt = re.sub(r"(?<=[\u4e00-\u9fff])(?:1|l|丨)$", "i", txt)
+    return txt
 
 
 def _is_cjk(s: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in s)
 
 
+def _roman_suffix(s: str) -> str:
+    m = re.search(r"(?<=[\u4e00-\u9fff])(iii|ii|i)$", s)
+    return m.group(1) if m else ""
+
+
 def _fuzzy_match_name(ocr_clean: str, target_clean: str) -> bool:
     if not ocr_clean or not target_clean:
         return False
+    # Never let Roman tier I falsely match tier II / III (e.g. 珠光莲花i MUST NOT match 珠光莲花ii!)
+    o_rom = _roman_suffix(ocr_clean)
+    t_rom = _roman_suffix(target_clean)
+    if o_rom and t_rom and o_rom != t_rom:
+        return False
     if target_clean in ocr_clean:
+        # Guard against target="珠光莲花i" substring-matching ocr="珠光莲花ii"
+        if t_rom and o_rom and o_rom != t_rom:
+            return False
         return True
     n_t = len(target_clean)
     n_o = len(ocr_clean)
     if _is_cjk(target_clean):
-        # CJK-only character-overlap tolerance (never run bag-of-chars on 26-letter English!)
+        # Use multiset (Counter) intersection so duplicate chars like 'ii' are never double-counted
+        tc = Counter(target_clean)
+        oc = Counter(ocr_clean)
+        common = sum((tc & oc).values())
         # Allow 1-character OCR slip for >= 4 char Chinese names (e.g. 黄昏圣质 -> 黄昏圣盾)
         if n_t >= 4 and abs(n_o - n_t) <= 1:
-            common = sum(1 for ch in target_clean if ch in ocr_clean)
             if common >= n_t - 1:
                 return True
         # Allow 1-2 char slip on >= 5 char Chinese names with matching prefix+suffix (e.g. 纳沃乐刃 -> 纳沃利迅刃)
         if n_t >= 5 and n_o >= 3 and abs(n_o - n_t) <= 2:
             if ocr_clean[:2] == target_clean[:2] and ocr_clean[-1] == target_clean[-1]:
-                common = sum(1 for ch in target_clean if ch in ocr_clean)
                 if common >= 3:
                     return True
         if n_t >= 3 and n_o >= n_t - 1:
-            common = sum(1 for ch in target_clean if ch in ocr_clean)
             if common / n_t >= 0.8 and abs(n_o - n_t) <= 3:
                 return True
         return False
@@ -738,7 +757,7 @@ class ScreenOCRAnalyzer:
         self._ocr = None
         self._init_error: str = ""
         self._ocr_lock = threading.Lock()
-        self._tables_ds_id: int = 0
+        self._tables_ds_key: Tuple[int, int] = (0, 0)
         self._aug_pairs: List[Tuple[Augment, str]] = []
         self._eq_pairs: List[Tuple[Equip, str]] = []
         self._trait_pairs: List[Tuple[Trait, str]] = []
@@ -778,15 +797,29 @@ class ScreenOCRAnalyzer:
             pass
 
     def _ensure_match_tables(self, ds: SeasonDataset) -> None:
-        ds_id = id(ds)
-        if self._tables_ds_id == ds_id and self._aug_pairs:
+        ds_key = (id(ds), len(ds.augments))
+        if self._tables_ds_key == ds_key and self._aug_pairs:
             return
         unique_augs: Dict[str, Augment] = {a.name: a for a in ds.augments.values()}
         aug_pairs: List[Tuple[Augment, str]] = []
+        # Also include alternate localized / OCR-safe aliases for tricky S19 augments (e.g. 珠光莲花 I/II, 爆点, 拼盘天梯)
+        extra_ocr_aliases: Dict[str, Tuple[str, ...]] = {
+            "珠光莲花 I": ("珠光莲花", "莲华绽放i", "透体莲花i", "水莲花i"),
+            "珠光莲花 II": ("莲华绽放ii", "透体莲花ii", "水莲花ii"),
+            "Drop": ("爆点i", "爆点"),
+            "Drop II": ("爆点ii",),
+            "羁绊天梯": ("拼盘天梯",),
+            "羁绊树": ("纹章树",),
+            "DD街区": ("嘀嘀街区",),
+        }
         for a in unique_augs.values():
             cn = _clean_ocr_text(a.name)
             if len(cn) >= 2:
                 aug_pairs.append((a, cn))
+            for al in extra_ocr_aliases.get(a.name, ()):
+                acl = _clean_ocr_text(al)
+                if len(acl) >= 2 and acl != cn:
+                    aug_pairs.append((a, acl))
             en = _clean_ocr_text(a.en_name)
             if len(en) >= 4 and en != cn:
                 aug_pairs.append((a, en))
@@ -827,7 +860,7 @@ class ScreenOCRAnalyzer:
         self._eq_pairs = eq_pairs
         self._trait_pairs = trait_pairs
         self._champ_pairs = champ_pairs
-        self._tables_ds_id = ds_id
+        self._tables_ds_key = ds_key
 
     def _ocr_crop(
         self,
@@ -1033,15 +1066,24 @@ class ScreenOCRAnalyzer:
         center_hits = self._ocr_crop(img_rgb, (0.12, 0.24, 0.88, 0.78), max_width=960)
         trait_hits = self._ocr_crop(img_rgb, (0.00, 0.14, 0.20, 0.78), max_width=440)
         shop_hits = self._ocr_crop(img_rgb, (0.16, 0.78, 0.84, 0.99), max_width=960)
+        # Right-side Champion Inspector panel (e.g. right-clicking 顶流明星 5-cost Zeri on bench!)
+        inspect_hits = self._ocr_crop(img_rgb, (0.83, 0.15, 1.00, 0.62), max_width=420)
+        # Top encounter / portal banner (e.g. 顶流明星: 4-6 回合前无法登场)
+        top_hits = self._ocr_crop(img_rgb, (0.35, 0.02, 0.76, 0.18), max_width=520)
 
-        res.raw_texts = [t for t, _, _ in center_hits + trait_hits + shop_hits]
+        res.raw_texts = [t for t, _, _ in center_hits + trait_hits + shop_hits + inspect_hits + top_hits]
         res.detected_augments, res.detected_items = self._match_augments_and_items(
             center_hits, shop_hits, ds, rating_engine, current_comp
         )
 
-        # 3. Match Active Traits on Left Sidebar (CN + EN)
+        # Detect opening encounter banner (e.g. 顶流明星)
+        top_joined = " ".join(t for t, _, _ in top_hits)
+        if "顶流明星" in top_joined or ("5费弈子" in top_joined and "4-6" in top_joined):
+            res.detected_encounter = "顶流明星"
+
+        # 3. Match Active Traits on Left Sidebar + Inspected Champion Panel (CN + EN)
         seen_tr: Set[str] = set()
-        for txt, _, _ in trait_hits:
+        for txt, _, _ in trait_hits + inspect_hits:
             ct = _clean_ocr_text(txt)
             for tr, target in self._trait_pairs:
                 if tr.api_name in seen_tr:
@@ -1051,8 +1093,22 @@ class ScreenOCRAnalyzer:
                     seen_tr.add(tr.api_name)
                     break
 
-        # 4. Match Champions in Shop (CN + EN)
+        # 4a. Match Inspected Champion on Right Panel (highest priority core unit!)
         seen_ch: Set[str] = set()
+        for txt, _, _ in inspect_hits:
+            ct = _clean_ocr_text(txt)
+            if len(ct) < 1:
+                continue
+            for ch, target in self._champ_pairs:
+                if (len(target) == 1 and ct == target) or (len(target) >= 2 and (ct == target or target in ct)):
+                    res.inspected_champion = ch
+                    res.detected_champions.append(ch)
+                    seen_ch.add(ch.api_name)
+                    break
+            if res.inspected_champion is not None:
+                break
+
+        # 4b. Match Champions in Shop (CN + EN)
         for txt, _, _ in shop_hits:
             ct = _clean_ocr_text(txt)
             if len(ct) < 1:
@@ -1071,5 +1127,6 @@ class ScreenOCRAnalyzer:
             res.detected_items,
             res.detected_traits,
             res.detected_champions,
+            inspected_champion=res.inspected_champion,
         )
         return res

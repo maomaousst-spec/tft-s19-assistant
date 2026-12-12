@@ -24,7 +24,8 @@ from data.live_stats import (
     LiveMetaStats,
     LiveMetaStatsFetcher,
     build_40k_meta_comps,
-    rank_official_comps_by_meta,
+    merge_and_deduplicate_comps,
+    sync_missing_augments_from_live,
 )
 from data.official_fetcher import (
     OfficialDataFetcher,
@@ -67,6 +68,17 @@ GAME_CANDIDATES = (
     ("UnrealWindow", None),                                # S19+ TFT Unreal Engine standalone client
     ("RiotWindowClass", "League of Legends (TM) Client"),  # Classic LoL / TFT client
 )
+
+APP_VERSION = "1.2.0"
+GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/maomaousst-spec/tft-s19-assistant/releases/latest"
+
+
+def _parse_semver(tag: str) -> tuple:
+    import re
+    nums = [int(x) for x in re.findall(r"\d+", str(tag or ""))[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
 
 
 def _make_tray_icon() -> QIcon:
@@ -216,11 +228,13 @@ class HotkeyBridge(QObject):
 
 
 class TFTAssistantController(QObject):
-    data_ready = Signal(object, object)  # SeasonDataset, LiveMetaStats
+    data_ready = Signal(object, object)         # SeasonDataset, LiveMetaStats (initial / manual refresh)
+    silent_data_ready = Signal(object, object)  # SeasonDataset, LiveMetaStats (background hotfix sync)
     data_error = Signal(str)
     toast_signal = Signal(str, int)
-    screen_analysis_ready = Signal(object)  # ScreenAnalysisResult
-    auto_choices_ready = Signal(object)     # ScreenAnalysisResult (auto watcher)
+    screen_analysis_ready = Signal(object)      # ScreenAnalysisResult
+    auto_choices_ready = Signal(object)         # ScreenAnalysisResult (auto watcher)
+    update_available = Signal(str, str)         # (latest_tag, release_url)
 
     def __init__(self, base_dir: Path, app: QApplication) -> None:
         super().__init__()
@@ -301,14 +315,24 @@ class TFTAssistantController(QObject):
         self._choice_watch_timer.timeout.connect(self._poll_choice_screen)
         self._choice_watch_timer.start()
 
+        # Hourly silent background meta refresh so fast hotfix days stay fresh without restarting!
+        self._bg_refreshing = False
+        self._auto_refresh_timer = QTimer(self)
+        self._auto_refresh_timer.setInterval(60 * 60 * 1000)  # every 60 minutes
+        self._auto_refresh_timer.timeout.connect(lambda: self._silent_refresh_async(force_live=True))
+        self._auto_refresh_timer.start()
+
         self._sponsor_dlg: Optional[SponsorDialog] = None
         self._guide_dlg: Optional[QuickGuideDialog] = None
+        self._latest_release_url: str = ""
 
         self.data_ready.connect(self._on_dataset_loaded)
+        self.silent_data_ready.connect(self._on_silent_data_refreshed)
         self.data_error.connect(self._on_dataset_error)
         self.toast_signal.connect(lambda m, d: self.toast.show_message(m, self._anchor_rect, d))
         self.screen_analysis_ready.connect(self._on_screen_analysis_ready)
         self.auto_choices_ready.connect(self._on_auto_choices_ready)
+        self.update_available.connect(self._on_update_available)
 
     def _wire_signals(self) -> None:
         self.win_tl.comp_selected.connect(self.select_comp)
@@ -378,8 +402,22 @@ class TFTAssistantController(QObject):
         self._apply_opacity()
         self.win_tl.show()
         self._reposition_windows()
-        self.toast.show_message("正在加载云顶之弈 S19 官方数据...", self._anchor_rect, 2200)
+
+        # Instant boot from local cache when available, then silently fetch latest hourly hotfix in background!
+        if not force_refresh:
+            cached_ds = self.fetcher.load_cached_only()
+            cached_live = self.live_stats_fetcher.load_cached_only()
+            if cached_ds is not None and cached_live is not None:
+                self._on_dataset_loaded(cached_ds, cached_live)
+                # Silently pull fresh upstream data on every open if cache is >15 min old
+                if self.live_stats_fetcher.cache_age_seconds() > 900 or self.fetcher.cache_age_seconds() > 7200:
+                    QTimer.singleShot(1500, lambda: self._silent_refresh_async(force_live=True))
+                QTimer.singleShot(6000, self._check_github_release_async)
+                return
+
+        self.toast.show_message("正在加载云顶之弈 S19 最新数据...", self._anchor_rect, 2200)
         self.load_data_async(force_refresh=force_refresh)
+        QTimer.singleShot(6000, self._check_github_release_async)
 
     def load_data_async(self, force_refresh: bool = False) -> None:
         def worker() -> None:
@@ -392,18 +430,112 @@ class TFTAssistantController(QObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _silent_refresh_async(self, force_live: bool = True) -> None:
+        """Background hotfix sync: refreshes live rolling stats & stale official data without interrupting play."""
+        if self._bg_refreshing:
+            return
+        self._bg_refreshing = True
+
+        def worker() -> None:
+            try:
+                need_off = self.fetcher.cache_age_seconds() > self.fetcher.CACHE_TTL_SECONDS
+                ds = self.fetcher.load_dataset(force_refresh=need_off)
+                live = self.live_stats_fetcher.load(force_refresh=force_live)
+                self.silent_data_ready.emit(ds, live)
+            except Exception:
+                self._bg_refreshing = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_silent_data_refreshed(self, ds: SeasonDataset, live: LiveMetaStats) -> None:
+        self._bg_refreshing = False
+        prev_comp_id = self.current_comp.comp_id if self.current_comp else ""
+        prev_comp_name = self.current_comp.name if self.current_comp else ""
+        self.ds = ds
+        self.live_stats = live or LiveMetaStats()
+        self._rebuild_all_comps()
+
+        # Preserve user's active comp selection smoothly (never yank their board mid-game!)
+        restored = next((c for c in self.all_comps if c.comp_id == prev_comp_id), None)
+        if restored is None and prev_comp_name:
+            restored = next((c for c in self.all_comps if c.name == prev_comp_name), None)
+        if restored is not None:
+            self.current_comp = restored
+        elif self.all_comps and self.current_comp is None:
+            self.current_comp = self.all_comps[0]
+
+        self._refresh_all_views()
+        ts_str = live.pc_updated_at or live.updated_at or ""
+        rec_k = f"{live.record_count / 10000:.1f}万" if live.record_count >= 10000 else str(live.record_count)
+        msg = (
+            f"🔄 Live S19 meta synced ({ts_str})"
+            if is_en()
+            else f"🔄 已自动同步最新实时数据（{ts_str} · {rec_k}条大师+记录）"
+        )
+        self.toast.show_message(msg, self._anchor_rect, 2800)
+
+    def _check_github_release_async(self) -> None:
+        def worker() -> None:
+            try:
+                import requests
+                r = requests.get(
+                    GITHUB_LATEST_RELEASE_API,
+                    headers={"User-Agent": "TFT-S19-Assistant", "Accept": "application/vnd.github+json"},
+                    timeout=4,
+                )
+                if r.status_code != 200:
+                    return
+                data = r.json()
+                tag = str(data.get("tag_name") or "").strip()
+                url = str(data.get("html_url") or "").strip()
+                if tag and url and _parse_semver(tag) > _parse_semver(APP_VERSION):
+                    self.update_available.emit(tag, url)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_available(self, latest_tag: str, release_url: str) -> None:
+        self._latest_release_url = release_url
+        # Add quick clickable menu item in system tray too
+        if hasattr(self, "tray") and self.tray.contextMenu():
+            import webbrowser
+            act_upd = QAction(f"🆕 下载新版本 {latest_tag}", self.tray.contextMenu())
+            act_upd.triggered.connect(lambda: webbrowser.open(release_url))
+            self.tray.contextMenu().insertAction(self.tray.contextMenu().actions()[0], act_upd)
+        msg = (
+            f"🆕 New version {latest_tag} available on GitHub Releases (click tray icon to download)"
+            if is_en()
+            else f"🆕 发现助手新版本 {latest_tag}！右键右下角托盘图标可一键直达下载"
+        )
+        self.toast.show_message(msg, self._anchor_rect, 4500)
+
     def _on_dataset_error(self, msg: str) -> None:
         self.toast.show_message(f"数据加载失败：{msg}", self._anchor_rect, 4500)
 
     def _rebuild_all_comps(self) -> None:
+        if self.ds and self.live_stats:
+            sync_missing_augments_from_live(self.ds, self.live_stats)
         meta_40k = build_40k_meta_comps(self.live_stats, self.ds) if self.ds else []
-        base = rank_official_comps_by_meta(self.ds.comps, meta_40k) if self.ds else []
-        self.all_comps = self.custom_comps + self.sheet_comps + meta_40k + base
+        self.all_comps = (
+            merge_and_deduplicate_comps(
+                meta_40k,
+                self.ds.comps,
+                self.sheet_comps,
+                self.custom_comps,
+                self.ds,
+                self.live_stats,
+            )
+            if self.ds
+            else list(self.custom_comps)
+        )
         if self.ds:
             from data.comp_guides import enrich_comp_augments, enrich_comp_guidance
             for c in self.all_comps:
-                enrich_comp_guidance(c, self.ds)
+                enrich_comp_guidance(c, self.ds, self.live_stats)
                 enrich_comp_augments(c, self.ds, self.live_stats)
+            # Keep ds.comps pointing purely to our unified zero-Tencent comp list for Equip/Emblem/Sheet lookups!
+            self.ds.comps = list(self.all_comps)
             if self.rating_engine is None:
                 self.rating_engine = S19RatingEngine(self.ds, self.all_comps, self.live_stats)
             else:
@@ -711,13 +843,17 @@ class TFTAssistantController(QObject):
             self.toggle_all_ui()
 
         parts = []
+        if res.detected_encounter:
+            parts.append(f"🌟奇遇:{res.detected_encounter}")
+        if res.inspected_champion:
+            parts.append(f"锁定核心:{res.inspected_champion.display_name}")
         if res.detected_augments:
             parts.append("海克斯:" + "/".join(a.augment.name for a in res.detected_augments[:3]))
         if res.detected_items:
             parts.append("装备:" + "/".join(i.equip.name for i in res.detected_items[:3]))
         if res.detected_traits:
             parts.append("羁绊:" + "/".join(t.name for t in res.detected_traits[:3]))
-        if res.detected_champions:
+        if res.detected_champions and not res.inspected_champion:
             parts.append("商店:" + "/".join(c.display_name for c in res.detected_champions[:3]))
 
         if res.recommended_comps:

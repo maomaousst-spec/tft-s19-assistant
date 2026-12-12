@@ -574,7 +574,7 @@ class BottomLeftWindow(_DraggableOverlayBase):
                 if not m.items:
                     continue
                 by_champ.setdefault(m.champion_api, Counter())
-                w = 2 if comp.source == "官方严选" else 1
+                w = 2 if comp.source in ("胜率大盘", "每日速报") else 1
                 for eq in m.items[:3]:
                     by_champ[m.champion_api][eq] += w
                 for beq in m.backup_items[:3]:

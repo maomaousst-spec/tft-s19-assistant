@@ -58,7 +58,7 @@ def _find_matching_official_comp(
     best: Optional[TeamComp] = None
     best_score = 0.0
     for comp in ds.comps:
-        if comp.source != "官方严选":
+        if comp.source not in ("胜率大盘", "每日速报"):
             continue
         if not allow_hero_aug and "强化专属" in comp.name:
             continue
@@ -85,7 +85,7 @@ def _build_carry_item_priors(ds: SeasonDataset) -> Dict[str, List[str]]:
                 continue
             by_champ.setdefault(m.champion_api, Counter())
             for it in m.items[:3]:
-                by_champ[m.champion_api][it] += 2 if comp.source == "官方严选" else 1
+                by_champ[m.champion_api][it] += 2 if comp.source in ("胜率大盘", "每日速报") else 1
     return {api: [eq for eq, _ in cnt.most_common(3)] for api, cnt in by_champ.items()}
 
 

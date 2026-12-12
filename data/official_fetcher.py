@@ -141,13 +141,31 @@ def _quality_to_tier(quality: Any) -> str:
 
 
 class OfficialDataFetcher:
-    CACHE_TTL_SECONDS = 6 * 3600  # 6 hours
+    CACHE_TTL_SECONDS = 2 * 3600  # 2 hours (fast hotfix sync)
 
     def __init__(self, base_dir: Path) -> None:
         self.base_dir = base_dir
         self.cache_dir = base_dir / "cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.raw_cache_path = self.cache_dir / "dataset_raw.json"
+
+    def cache_age_seconds(self) -> float:
+        if not self.raw_cache_path.exists():
+            return 1e9
+        try:
+            cached = json.loads(self.raw_cache_path.read_text(encoding="utf-8"))
+            return max(0.0, time.time() - float(cached.get("_fetched_ts") or 0))
+        except Exception:
+            return 1e9
+
+    def load_cached_only(self) -> Optional[SeasonDataset]:
+        if not self.raw_cache_path.exists():
+            return None
+        try:
+            raw = json.loads(self.raw_cache_path.read_text(encoding="utf-8"))
+            return self._build_dataset(raw)
+        except Exception:
+            return None
 
     def load_dataset(self, force_refresh: bool = False) -> SeasonDataset:
         raw: Optional[Dict[str, Any]] = None
@@ -234,48 +252,10 @@ class OfficialDataFetcher:
         except Exception:
             pass
 
-        # Curated official lineups
+        # NOTE: Tencent curated official lineups (lineup_detail_total / mlol) are intentionally disabled;
+        # live comps come exclusively from 40k Master+ PC stats + daily UP主 hotfix feed + user sheet/custom comps.
         lineups_raw: List[Dict[str, Any]] = []
-        try:
-            lu_url = f"https://game.gtimg.cn/images/lol/act/tftzlkauto/json/lineupJson/{season_id}/6/lineup_detail_total.json"
-            lu = self._get_json(lu_url, timeout=12)
-            lineups_raw = lu.get("lineup_list", [])
-        except Exception:
-            pass
-
-        # Ranked win-rate meta comps (mlol)
         mlol_raw: List[Dict[str, Any]] = []
-        try:
-            payload = {
-                "req_group": [
-                    {
-                        "req_alias": "tft_lineup_group_list",
-                        "is_return_source": 0,
-                        "req_params": {
-                            "queue_id": "1100",
-                            "tier_part": "2",
-                            "time_type": "d_grouping",
-                            "version_id": "v3",
-                        },
-                    }
-                ]
-            }
-            r = requests.post(
-                MLOL_WINRATE_URL,
-                headers=HEADERS,
-                data=json.dumps(payload),
-                timeout=12,
-                verify=False,
-            )
-            if r.status_code == 200:
-                j = r.json()
-                mlol_raw = (
-                    j.get("data", [{}])[0]
-                    .get("data", {})
-                    .get("main_traits_data", [])
-                )
-        except Exception:
-            pass
 
         return {
             "season_id": season_id,
@@ -515,12 +495,8 @@ class OfficialDataFetcher:
             if chess_id:
                 ds.champions_by_id[chess_id] = champ
 
-        # 7. Parse Official Curated Comps (lineup_detail_total.json)
-        curated_comps = self._parse_curated_lineups(raw.get("lineups", []), ds)
-        # Note: Tencent mlol win-rate groups have heavy capped-board survivorship bias (e.g. avg_rank 1.00 / top4 100%).
-        # Primary 胜率大盘 is now supplied by 40,000-match real high-elo full-game stats (data/live_stats.py).
-        # Keep only realistic mlol entries as an offline fallback when live stats are unavailable.
-        ds.comps = curated_comps
+        # 7. Do NOT load stale Tencent 官方严选 lineups; ds.comps is populated by unified live meta + daily pro + user sheet.
+        ds.comps = []
         return ds
 
     def _resolve_champion_api(self, raw_id: str, ds: SeasonDataset) -> Optional[str]:

@@ -235,8 +235,14 @@ def _synthesize_early_members(comp: TeamComp, ds: SeasonDataset) -> List[CompMem
     return members
 
 
-def enrich_comp_guidance(comp: TeamComp, ds: SeasonDataset) -> None:
-    """Populate clean, gameplay-only early_info, d_time, location_info, and early_members in-place."""
+def enrich_comp_guidance(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> None:
+    """Populate clean, gameplay-only early_info, d_time, location_info, and early_members in-place.
+
+    Priority:
+    1. Live hot-reloaded daily Challenger guides (meta_live_guides.json) — always overrides stale static text.
+    2. Built-in CURATED_S19_GUIDES fallback.
+    3. Dynamic unit/unlock fallback.
+    """
     unit_names = {
         ds.champions[m.champion_api].display_name
         for m in comp.members
@@ -251,70 +257,92 @@ def enrich_comp_guidance(comp: TeamComp, ds: SeasonDataset) -> None:
     if _is_boilerplate(comp.location_info):
         comp.location_info = ""
 
-    # 2. Match curated S19 archetype guide (fills missing or overrides mismatched hero-aug text)
-    matched_guide: Optional[Tuple[str, str, str]] = None
-    for req_units, g_early, g_mid, g_loc in CURATED_S19_GUIDES:
-        if all(u in unit_names for u in req_units):
-            matched_guide = (g_early, g_mid, g_loc)
-            break
+    # 2a. Check live hot-reloaded daily meta guides FIRST (overrides stale patch text seamlessly!)
+    hf = getattr(live_stats, "hotfix_guides", None) if live_stats else None
+    hotfix_matched: Optional[Tuple[str, str, str]] = None
+    if isinstance(hf, dict):
+        for entry in hf.get("curated_guides") or []:
+            req = entry.get("units") or []
+            if req and all(u in unit_names for u in req):
+                hotfix_matched = (
+                    str(entry.get("early_info") or ""),
+                    str(entry.get("d_time") or ""),
+                    str(entry.get("location_info") or ""),
+                )
+                break
 
-    if matched_guide:
-        g_early, g_mid, g_loc = matched_guide
-        # For meta_40k & sheet comps (or missing fields on official comps), use curated clean S19 guide!
-        if comp.source != "官方严选" or not comp.early_info:
-            comp.early_info = g_early
-        if comp.source != "官方严选" or not comp.d_time:
-            comp.d_time = g_mid
-        if not comp.location_info or (comp.source != "官方严选" and "阿狸" in comp.location_info and "阿狸" not in unit_names):
-            comp.location_info = g_loc
+    if hotfix_matched:
+        g_early, g_mid, g_loc = hotfix_matched
+        # Preserve user's own imported sheet & daily_injected_comps custom text when already filled
+        keep_own = comp.source in ("表格导入", "每日速报")
+        if not keep_own or not comp.early_info:
+            comp.early_info = g_early or comp.early_info
+        if not keep_own or not comp.d_time:
+            comp.d_time = g_mid or comp.d_time
+        if not keep_own or not comp.location_info:
+            comp.location_info = g_loc or comp.location_info
     else:
-        # Generic gameplay-focused fallback synthesized from actual units, carries & unlockables
-        carries = [
-            ds.champions[m.champion_api]
-            for m in comp.members
-            if m.champion_api in ds.champions and (m.is_carry or m.items)
-        ]
-        if not carries:
-            carries = [ds.champions[m.champion_api] for m in comp.members[:2] if m.champion_api in ds.champions]
-        front = [
-            ds.champions[m.champion_api]
-            for m in comp.members
-            if m.champion_api in ds.champions and _parse_int(ds.champions[m.champion_api].attack_range, 1) <= 2
-        ]
-        carry_s = "、".join(c.display_name for c in carries[:2]) or "主C"
-        tank_s = front[0].display_name if front else "主坦"
+        # 2b. Match built-in curated S19 archetype guide
+        matched_guide: Optional[Tuple[str, str, str]] = None
+        for req_units, g_early, g_mid, g_loc in CURATED_S19_GUIDES:
+            if all(u in unit_names for u in req_units):
+                matched_guide = (g_early, g_mid, g_loc)
+                break
 
-        # Primary trait name
-        t_cnt: Counter = Counter()
-        for m in comp.members:
-            ch = ds.champions.get(m.champion_api)
-            if ch:
-                for tname in ch.all_traits:
-                    t_cnt[tname] += 1
-        top_traits = "/".join(tn for tn, _ in t_cnt.most_common(2)) or "核心羁绊"
-        unlock_s = _build_unlock_summary(comp, ds)
+        if matched_guide:
+            g_early, g_mid, g_loc = matched_guide
+            if comp.source != "官方严选" or not comp.early_info:
+                comp.early_info = g_early
+            if comp.source != "官方严选" or not comp.d_time:
+                comp.d_time = g_mid
+            if not comp.location_info or (comp.source != "官方严选" and "阿狸" in comp.location_info and "阿狸" not in unit_names):
+                comp.location_info = g_loc
+        else:
+            # Generic gameplay-focused fallback synthesized from actual units, carries & unlockables
+            carries = [
+                ds.champions[m.champion_api]
+                for m in comp.members
+                if m.champion_api in ds.champions and (m.is_carry or m.items)
+            ]
+            if not carries:
+                carries = [ds.champions[m.champion_api] for m in comp.members[:2] if m.champion_api in ds.champions]
+            front = [
+                ds.champions[m.champion_api]
+                for m in comp.members
+                if m.champion_api in ds.champions and _parse_int(ds.champions[m.champion_api].attack_range, 1) <= 2
+            ]
+            carry_s = "、".join(c.display_name for c in carries[:2]) or "主C"
+            tank_s = front[0].display_name if front else "主坦"
 
-        if not comp.early_info:
-            comp.early_info = f"前期用 {top_traits} 低费牌打工保血，核心输出装先给打工卡过渡，稳健攒经济拉人口。"
-        if not comp.d_time:
-            max_cost = max((c.cost for c in carries), default=4)
-            if max_cost <= 2:
-                base_mid = f"5-6级卡50利息慢D三星 {carry_s}，3星后拉人口补齐 {top_traits}。"
-            elif max_cost == 3:
-                base_mid = f"7级卡利息慢D三星 {carry_s} 与前排，成型后上8补高费羁绊。"
-            else:
-                # Pick exact trait-matched S19 5-cost options for Level 9!
-                comp_tids = {tid for m in comp.members if m.champion_api in ds.champions for tid in ds.champions[m.champion_api].all_trait_ids}
-                c5 = [
-                    ch for ch in ds.champions.values()
-                    if ch.cost == 5 and ch.display_name not in unit_names
-                ]
-                c5.sort(key=lambda ch: len(set(ch.all_trait_ids) & comp_tids), reverse=True)
-                lv9_picks = "/".join(ch.display_name for ch in c5[:2]) or "蒙多医生/蔚"
-                base_mid = f"4-2拉8级搜2星 {carry_s} 与前排 {tank_s} 锁血，上9优先补 {lv9_picks} 拉满上限。"
-            comp.d_time = f"{unlock_s}；{base_mid}" if unlock_s else base_mid
-        if not comp.location_info:
-            comp.location_info = f"前排 {tank_s} 顶第一排吸收火力，核心输出 {carry_s} 沉底安全角落避开敌方集火。"
+            t_cnt: Counter = Counter()
+            for m in comp.members:
+                ch = ds.champions.get(m.champion_api)
+                if ch:
+                    for tname in ch.all_traits:
+                        t_cnt[tname] += 1
+            top_traits = "/".join(tn for tn, _ in t_cnt.most_common(2)) or "核心羁绊"
+            unlock_s = _build_unlock_summary(comp, ds)
+
+            if not comp.early_info:
+                comp.early_info = f"前期用 {top_traits} 低费牌打工保血，核心输出装先给打工卡过渡，稳健攒经济拉人口。"
+            if not comp.d_time:
+                max_cost = max((c.cost for c in carries), default=4)
+                if max_cost <= 2:
+                    base_mid = f"5-6级卡50利息慢D三星 {carry_s}，3星后拉人口补齐 {top_traits}。"
+                elif max_cost == 3:
+                    base_mid = f"7级卡利息慢D三星 {carry_s} 与前排，成型后上8补高费羁绊。"
+                else:
+                    comp_tids = {tid for m in comp.members if m.champion_api in ds.champions for tid in ds.champions[m.champion_api].all_trait_ids}
+                    c5 = [
+                        ch for ch in ds.champions.values()
+                        if ch.cost == 5 and ch.display_name not in unit_names
+                    ]
+                    c5.sort(key=lambda ch: len(set(ch.all_trait_ids) & comp_tids), reverse=True)
+                    lv9_picks = "/".join(ch.display_name for ch in c5[:2]) or "蒙多医生/蔚"
+                    base_mid = f"4-2拉8级搜2星 {carry_s} 与前排 {tank_s} 锁血，上9优先补 {lv9_picks} 拉满上限。"
+                comp.d_time = f"{unlock_s}；{base_mid}" if unlock_s else base_mid
+            if not comp.location_info:
+                comp.location_info = f"前排 {tank_s} 顶第一排吸收火力，核心输出 {carry_s} 沉底安全角落避开敌方集火。"
 
     # 3. Ensure every comp has an early_members board so the 「前期」 tab is always available!
     if not comp.early_members:
@@ -322,26 +350,8 @@ def enrich_comp_guidance(comp: TeamComp, ds: SeasonDataset) -> None:
 
 
 def _lookup_live_aug(aug, live_stats):
-    if not live_stats or not live_stats.augments_by_name:
-        return None
-    amap = live_stats.augments_by_name
-    raw = aug.name.strip()
-    if raw in amap:
-        return amap[raw]
-    base = raw.rstrip("+").strip()
-    if base in amap:
-        return amap[base]
-    for suf in (" I", " II", " III", "I", "II", "III"):
-        if base.endswith(suf):
-            b2 = base[: -len(suf)].strip()
-            if b2 in amap:
-                return amap[b2]
-    roman = {1: "I", 2: "II", 3: "III"}.get(aug.tier, "")
-    if roman:
-        for cand in (f"{base} {roman}", f"{base}{roman}"):
-            if cand in amap:
-                return amap[cand]
-    return None
+    from data.live_stats import lookup_live_augment_stat
+    return lookup_live_augment_stat(aug, live_stats)
 
 
 def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> None:
@@ -373,20 +383,36 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
     }
     is_hero_aug_comp = "强化专属" in comp.name
 
-    # Keep valid existing official / sheet recommended augments first (deduplicating "+" / tier variants)
+    # 1. Keep valid existing signature / injected / sheet recommended augments first
     picked: List[str] = []
     picked_names = set()
     for raw_k in list(comp.augments_recomm):
         a = aug_by_key.get(raw_k)
         if not a:
             continue
-        # Never carry unrelated hero-exclusive augments onto a standard comp
         if "你最强大的那个【" in (a.description or "") and not is_hero_aug_comp:
             continue
         base_nm = _norm_aug_base(a.name)
         if base_nm not in picked_names:
             picked.append(a.api_name)
             picked_names.add(base_nm)
+
+    # 2. Seed comp-specific pro recommended augments from live hotfix curated_guides (e.g. 羁绊天梯 for Kayle, 刷新.exe for Pop)
+    aug_by_name = {a.name: a for a in unique_augs}
+    hf = getattr(live_stats, "hotfix_guides", None) if live_stats else None
+    if isinstance(hf, dict):
+        for entry in hf.get("curated_guides") or []:
+            req = entry.get("units") or []
+            if req and all(u in comp_unit_names for u in req):
+                for anm in entry.get("augments") or []:
+                    a = aug_by_name.get(str(anm).strip())
+                    if not a:
+                        continue
+                    base_nm = _norm_aug_base(a.name)
+                    if base_nm not in picked_names:
+                        picked.append(a.api_name)
+                        picked_names.add(base_nm)
+                break
 
     if len(picked) >= 6:
         comp.augments_recomm = picked[:6]
@@ -413,7 +439,16 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
 
     reroll_kws = ("刷新", "D牌", "门票", "街区", "复制器", "福袋", "1费", "2费", "3星", "三星", "免费")
     fast95_kws = ("经验", "升级", "金币", "利息", "贷款", "人口", "5费", "连胜", "等级")
-    combat_kws = ("装备", "锻造器", "神器", "光明", "暴击", "法术强度", "攻击力", "攻速", "护盾", "治疗", "全能吸血", "增伤")
+    ad_kws = ("大剑", "攻速", "攻击力", "反曲之弓", "物理", "暴击")
+    ap_kws = ("大棒", "法杖", "法力", "女神之泪", "法术强度", "技能暴击", "魔杖")
+    combat_kws = ("装备", "锻造器", "神器", "光明", "护盾", "治疗", "全能吸血", "增伤")
+
+    # Detect comp's primary damage profile (AD vs AP) from main carry items
+    carry_item_names = " ".join(
+        ds.equips[e].name for m in comp.members if (m.is_carry or m.items) for e in m.items[:3] if e in ds.equips
+    )
+    is_ap_comp = sum(1 for k in ("珠光", "虚空", "莫雷洛", "蓝霸符", "灭世者", "纳什", "大天使") if k in carry_item_names) >= 2
+    is_ad_comp = sum(1 for k in ("无尽", "轻语", "海妖", "鬼索", "饮血", "泰坦", "斯特拉克", "死亡之刃") if k in carry_item_names) >= 2
 
     all_trait_names = {tr.name for tr in ds.traits.values() if tr.name and len(tr.name) >= 2}
     comp_active_traits = {tn for tn, cnt in trait_cnt.items() if cnt >= 2}
@@ -439,8 +474,8 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
         if bracket_traits and not (bracket_traits & comp_active_traits):
             continue
         st = _lookup_live_aug(a, live_stats)
-        # Skip weak/trap augments when live stats exist
-        if st and st.samples >= 30 and st.avg_placement >= 4.55:
+        # Skip weak/trap generic augments (keep trait emblems/specifics even if global avg varies)
+        if not bracket_traits and st and st.samples >= 30 and st.avg_placement >= 4.58:
             continue
 
         text = f"{a.name} {desc}"
@@ -449,36 +484,35 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
         trait_hit = False
         for rank_i, tn in enumerate(top_traits):
             if len(tn) >= 2 and (f"【{tn}】" in text or tn in a.name):
-                # Require trait to be a real vertical (>=3 units) or emblem match
-                if trait_cnt[tn] < 3 and not any(k in a.name for k in ("之徽", "之冕", "之魂", "纹章")):
+                if trait_cnt[tn] < 3 and not any(k in a.name for k in ("之环", "之冕", "之魂", "纹章")):
                     continue
-                sc += 26.0 - rank_i * 4.0
-                if any(k in a.name for k in ("之徽", "之冕", "之魂", "纹章")):
+                sc += 48.0 - rank_i * 5.0
+                if any(k in a.name for k in ("之环", "之冕", "之魂", "纹章")):
                     sc += 6.0
                 trait_hit = True
                 break
 
-        # 2. Archetype fit (Reroll / Fast 95 / Standard Combat+Items)
+        # 2. Archetype + Damage Profile fit (Reroll / Fast95 / AD / AP)
         if not trait_hit:
             if is_reroll and any(k in text for k in reroll_kws):
-                sc += 14.0
+                sc += 28.0
             elif is_fast95 and any(k in text for k in fast95_kws):
-                sc += 15.0
+                sc += 28.0
+            elif is_ap_comp and any(k in text for k in ap_kws):
+                sc += 24.0
+            elif is_ad_comp and any(k in text for k in ad_kws):
+                sc += 24.0
             elif any(k in text for k in combat_kws):
-                sc += 10.0
+                sc += 12.0
 
         if sc <= 0:
             continue
 
-        # 3. Real live Master+ performance weighting (SS/S high-winrate augments float to the top!)
+        # 3. Bounded live performance tie-breaker (clamped ±7 so global SS augments never overwrite every comp's identity!)
         if st and st.samples >= 20:
-            sc += (4.55 - st.avg_placement) * 18.0
-            if st.tier == "SS":
-                sc += 8.0
-            elif st.tier == "S":
-                sc += 4.0
+            sc += max(-7.0, min(7.0, (4.45 - st.avg_placement) * 9.0))
         else:
-            sc -= 5.0
+            sc -= 3.0
 
         scored.append((sc, a.api_name, base_nm))
 
@@ -510,7 +544,7 @@ _PRECONDITION_RULES: List[Tuple[Tuple[str, ...], str]] = [
     (("主宰", "薇恩", "花射薇恩"), "开局反曲弓/大剑多（羊刀必备）+ 前期嫖到 VN/派克，且场内同行 <= 1 家时优先冲，烂分极稳。"),
     (("高能流行", "萨勒芬妮", "吉格斯"), "开局发萨勒芬妮/高能流行牌，或 2-1 拿到经济/D牌类海克斯 + 法爆/青龙刀/羊刀合适再玩，吃鸡率高达 18.6%。"),
     (("编舞", "阿狸", "盖伦阿狸"), "法装开局（法爆/青龙刀/纳什）+ 2-1/3阶段能凑 4 个不同心之钢或天才弈子解锁拉露恩时首选，上 9 补奈德丽质变。"),
-    (("护卫", "贾克斯", "烈娜塔"), "前期护卫牌胡（贾克斯/烈娜塔来牌多）+ 肉装（板甲/狂徒）配法强装（蓝霸符/法爆/青龙刀）合适时优先玩，成型吃鸡率 16%。"),
+    (("护卫", "贾克斯"), "🔥【19.1c首推T0赌阵】彻底不带烈娜塔改带萨勒芬妮！2-3前必D4下解芬妮；武器青龙刀+泰坦+饮血，芬妮鬼书+虚空杖+青龙刀，狗头别做石像鬼；8级优先补蔚>吸血鬼。"),
     (("合奏", "娑娜"), "大成上限 95（前四 71% / 吃鸡 42%）：需前期极致连胜或双经济海克斯速上 9/10 解锁高费合奏核心，切忌低血量强冲。"),
     (("爵士", "金克丝", "PDD"), "前期装备够早（凑齐 3 件装尽快 7 级解锁金克丝）+ 血量经济健康能上 9 解锁史密奇时强度极高。"),
     (("离子火花",), "强烈建议拿到 S 级专属海克斯「夜空正被点亮」（前四 63.3%）或离子火花转职，且早期有金克丝/安妮装备再开 7 离子；无专属时容易烂分。"),
@@ -528,8 +562,8 @@ _PRECONDITION_RULES: List[Tuple[Tuple[str, ...], str]] = [
 
 
 def get_comp_precondition(comp: TeamComp, ds: SeasonDataset, live_stats: Optional[LiveMetaStats] = None) -> str:
-    """Return concrete S19 entry precondition (前置条件) for any comp."""
-    if comp.opening_note and len(comp.opening_note.strip()) >= 8 and not any(
+    """Return concrete S19 entry precondition (前置条件) for any comp, preferring live hotfix rules."""
+    if comp.source == "表格导入" and comp.opening_note and len(comp.opening_note.strip()) >= 8 and not any(
         b in comp.opening_note for b in ("基于外服", "来源：表格导入")
     ):
         return comp.opening_note.strip()
@@ -540,6 +574,25 @@ def get_comp_precondition(comp: TeamComp, ds: SeasonDataset, live_stats: Optiona
         if m.champion_api in ds.champions
     }
     hay = nm + " " + " ".join(unit_names)
+    # 1. Check live hot-reloaded daily preconditions first (carries latest hotfix buffs & pitfall warnings!)
+    hf = getattr(live_stats, "hotfix_guides", None) if live_stats else None
+    if isinstance(hf, dict) and "强化专属" not in nm:
+        for rule in hf.get("preconditions") or []:
+            note = str(rule.get("note") or "").strip()
+            if not note:
+                continue
+            req_all = rule.get("require_all") or []
+            if req_all:
+                if all(k in hay for k in req_all):
+                    return note
+                continue
+            kws = rule.get("keywords") or []
+            if kws and (any(k in nm for k in kws) or (len(kws) >= 2 and all(k in hay for k in kws[:2]))):
+                return note
+    if comp.opening_note and len(comp.opening_note.strip()) >= 8 and not any(
+        b in comp.opening_note for b in ("基于外服", "来源：表格导入")
+    ):
+        return comp.opening_note.strip()
     for kws, note in _PRECONDITION_RULES:
         if any(k in nm for k in kws) or (len(kws) >= 2 and all(k in hay for k in kws[:2])):
             return note
@@ -584,12 +637,12 @@ SLEEPER_SPOTLIGHTS: List[Dict[str, str]] = [
         "search_comp": "合奏",
     },
     {
-        "tag": "冷门吃鸡",
-        "title": "护卫贾克斯 / 烈娜塔（6护卫低同行）",
-        "stats": "均排 4.32 · 前四 53.1% · 吃鸡 16.0% · 出场 4.5%",
-        "precondition": "前期护卫体系牌顺 + 肉装（板甲/狂徒）与法装（蓝霸符/青龙刀/法爆）齐备，同行远少于烬和VN！",
-        "guide": "6护卫超高护盾抗伤，后排萨勒芬妮/烈娜塔持续打输出，中后期容错极高，极易偷鸡。",
-        "search_comp": "护卫",
+        "tag": "首推赌阵",
+        "title": "6护卫贾克斯 + 萨勒芬妮（已淘汰旧版烈娜塔）",
+        "stats": "均排 4.18 · 前四 54.8% · 吃鸡 21.2% · 出场 7.4%",
+        "precondition": "开局武器/芬妮/大剑水滴多直接冲！2-3前D4下解芬妮，8级优先补1张蔚（开2电子舞曲质变）。",
+        "guide": "6护卫超高双抗，武器青龙刀+泰坦+饮血，芬妮鬼书+虚空杖+青龙刀铺满重伤法穿，狗头振奋+冕卫+狂徒（少做石像鬼）。",
+        "search_comp": "贾克斯",
     },
     {
         "tag": "专属偷分",
@@ -600,4 +653,177 @@ SLEEPER_SPOTLIGHTS: List[Dict[str, str]] = [
         "search_comp": "鳄鱼强化专属",
     },
 ]
+
+
+def build_live_sleeper_spotlights(
+    ds: SeasonDataset,
+    live_stats: Optional[LiveMetaStats],
+    all_comps: List[TeamComp],
+) -> List[Dict[str, str]]:
+    """Dynamically compute Sleeper / Hero-Augment / Artifact-Carry spotlights + daily Pro Hotfix Highlights!"""
+    out: List[Dict[str, str]] = []
+    # 0. Prepend daily hot-reloaded Challenger / Bilibili Pro Spotlights & Pitfall Warnings!
+    hf = getattr(live_stats, "hotfix_guides", None) if live_stats else None
+    if isinstance(hf, dict):
+        for sp in hf.get("pro_spotlights") or []:
+            if isinstance(sp, dict) and sp.get("title"):
+                out.append({
+                    "tag": str(sp.get("tag") or "🔥 高手速报"),
+                    "title": str(sp.get("title") or ""),
+                    "stats": str(sp.get("stats") or ""),
+                    "precondition": str(sp.get("precondition") or ""),
+                    "guide": str(sp.get("guide") or ""),
+                    "search_comp": str(sp.get("search_comp") or ""),
+                })
+
+    if not live_stats or not live_stats.is_populated:
+        return out or list(SLEEPER_SPOTLIGHTS)
+
+    import re as _re
+
+    # 1. Top Live Hero-Exclusive Augments (auto-adapts whenever a hotfix buffs/nerfs a hero augment!)
+    hero_hits: List[Tuple[float, str, str, object]] = []
+    seen_hero_nm: Set[str] = set()
+    for a in ds.augments.values():
+        desc = a.description or ""
+        if "你最强大的那个【" not in desc:
+            continue
+        base = a.name.rstrip("+").strip()
+        if base in seen_hero_nm:
+            continue
+        st = live_stats.augments_by_name.get(a.name) or live_stats.augments_by_name.get(base)
+        if not st or st.samples < 30:
+            continue
+        m_h = _re.search(r"你最强大的那个【([^】]+)】", desc)
+        hero_nm = m_h.group(1) if m_h else ""
+        seen_hero_nm.add(base)
+        hero_hits.append((st.avg_placement, hero_nm, a.name, st))
+
+    hero_hits.sort(key=lambda x: x[0])
+    for avg_p, hero_nm, aug_nm, st in hero_hits[:2]:
+        if avg_p <= 4.35:
+            out.append({
+                "tag": f"{st.tier} 英雄专属",
+                "title": f"{hero_nm}英雄专属 ·「{aug_nm}」",
+                "stats": f"实时均排 {st.avg_placement:.2f} · 前四 {st.top4_rate:.1f}% · 吃鸡 {st.win_rate:.1f}%（{st.samples:,}场）",
+                "precondition": f"2-1 刷到「{aug_nm}」且装备对口直接拿！当前版本高分段冷门强势英雄专属。",
+                "guide": f"围绕三星{hero_nm}配核心输出/续航装（点右侧「选用关联阵容」查看完整出装与站位）。",
+                "search_comp": f"{hero_nm}强化专属" if any(f"{hero_nm}强化专属" in c.name for c in all_comps) else hero_nm,
+            })
+
+    # 2. Live Low-Pick High-Winrate Sleeper / Capstone Comps from hourly rolling PC meta
+    # Strict quality gate: avg_rank <= 4.30 (prevents contested 4.39 comps like 高能流行 from showing as dark horses!)
+    existing_sp_hints = {str(s.get("search_comp") or "") for s in out if s.get("search_comp")}
+    meta_comps = [c for c in all_comps if c.source == "胜率大盘" and c.avg_rank is not None and c.pick_rate is not None]
+    sleepers = [
+        c for c in meta_comps
+        if (c.pick_rate or 99.0) <= 5.5
+        and (c.avg_rank or 9.0) <= 4.30
+        and (c.win_rate or 0.0) >= 12.0
+        and ((c.win_rate or 0.0) >= 13.0 or (c.top4_rate or 0.0) >= 54.0)
+        and not any(h and h in c.name for h in existing_sp_hints)
+    ]
+    sleepers.sort(key=lambda c: (c.avg_rank or 9.0, -(c.win_rate or 0.0)))
+    for sc in sleepers[:2]:
+        clean_nm = _re.sub(r"^【大盘】\s*", "", sc.name).strip()
+        is_cap = (sc.pick_rate or 0.0) <= 2.2 and (sc.win_rate or 0.0) >= 24.0
+        out.append({
+            "tag": "大成天花板" if is_cap else "冷门高胜黑马",
+            "title": f"{clean_nm}（出场仅 {sc.pick_rate:.1f}%）",
+            "stats": f"实时均排 {sc.avg_rank:.2f} · 前四 {sc.top4_rate:.1f}% · 吃鸡 {sc.win_rate:.1f}%（{sc.sample_count or 0:,}场）",
+            "precondition": get_comp_precondition(sc, ds, live_stats),
+            "guide": f"前期：{sc.early_info or '连胜保血过渡'}  |  节奏：{sc.d_time or '稳血上人口成型'}",
+            "search_comp": clean_nm.split("·")[0],
+        })
+
+    # 3. Live Top Artifact / Tank-Carry God Combo (dynamically checks Nasus + overall top live Artifact holder!)
+    nasus_bits = []
+    for iname in ("探索者的护臂", "飞升护符", "光明版大天使之杖", "大天使之杖", "泰坦的坚决"):
+        ist = live_stats.items_by_name.get(iname)
+        if not ist:
+            continue
+        for h in ist.top_units:
+            if h.unit_name == "内瑟斯" and h.samples >= 40 and h.avg_placement <= 4.25:
+                nasus_bits.append((h.avg_placement, iname, h.top4_rate, h.samples))
+                break
+    if nasus_bits:
+        nasus_bits.sort(key=lambda x: x[0])
+        top_n = nasus_bits[:3]
+        stat_str = " · ".join(f"{nm} 前四 {t4:.1f}%({smp}场)" for _, nm, t4, smp in top_n)
+        out.append({
+            "tag": "神器战神",
+            "title": "狗头（内瑟斯）· 神器/大天使战神玩法",
+            "stats": stat_str,
+            "precondition": "古典乐/主宰前期狗头来牌多，或锻造器开出「探索者的护臂 / 飞升护符 / 光明大天使」直接养狗头！",
+            "guide": "出装大天使+泰坦+神器/狂徒，单顶前排越打越肉一敲秒后排，极克慢热阵容。",
+            "search_comp": "古典乐",
+        })
+
+    # Also find the #1 non-Nasus Artifact-Champion combo in current live data!
+    best_art_combo: Optional[Tuple[float, str, str, float, int]] = None
+    for iname, ist in live_stats.items_by_name.items():
+        if ist.category != "artifact" or ist.samples < 250:
+            continue
+        for h in ist.top_units[:3]:
+            if h.unit_name == "内瑟斯" or h.samples < 80:
+                continue
+            if best_art_combo is None or h.avg_placement < best_art_combo[0]:
+                best_art_combo = (h.avg_placement, h.unit_name, iname, h.top4_rate, h.samples)
+    if best_art_combo and best_art_combo[0] <= 4.10:
+        avg_h, uname, iname, t4_h, smp_h = best_art_combo
+        out.append({
+            "tag": "实时神器天配",
+            "title": f"{uname} +「{iname}」",
+            "stats": f"实测持装均排 {avg_h:.2f} · 前四 {t4_h:.1f}%（{smp_h:,}场大师+样本）",
+            "precondition": f"神器锻造器刷到「{iname}」时，当前版本给【{uname}】契合度断层领先！",
+            "guide": f"可优先围绕 {uname} 所在体系转阵（点击右侧按钮直接切到包含 {uname} 的高胜率阵容）。",
+            "search_comp": uname,
+        })
+
+    # 4. Top Live Trait-Exclusive Power Augment (e.g. 夜空正被点亮 / 棱彩巡演 / 刷新.exe)
+    all_trait_names = {tr.name for tr in ds.traits.values() if tr.name and len(tr.name) >= 2}
+    trait_augs: List[Tuple[float, str, str, str, object]] = []
+    seen_ta: Set[str] = set()
+    for a in ds.augments.values():
+        desc = a.description or ""
+        if "你最强大的那个【" in desc:
+            continue
+        base = a.name.rstrip("+").strip()
+        if base in seen_ta:
+            continue
+        st = live_stats.augments_by_name.get(a.name) or live_stats.augments_by_name.get(base)
+        if not st or st.samples < 150 or st.tier not in ("SS", "S"):
+            continue
+        matched_tr = next((tn for tn in all_trait_names if f"【{tn}】" in desc or tn in a.name), "")
+        if not matched_tr:
+            continue
+        seen_ta.add(base)
+        trait_augs.append((st.avg_placement, matched_tr, a.name, desc, st))
+    trait_augs.sort(key=lambda x: x[0])
+    for avg_p, tname, aname, desc, st in trait_augs[:1]:
+        out.append({
+            "tag": f"{st.tier} 羁绊专属",
+            "title": f"{tname}专属海克斯 ·「{aname}」",
+            "stats": f"实时均排 {st.avg_placement:.2f} · 前四 {st.top4_rate:.1f}% · 吃鸡 {st.win_rate:.1f}%（{st.samples:,}场）",
+            "precondition": f"刷到「{aname}」直接考虑转【{tname}】体系，当前版本实测最强羁绊专属海克斯之一。",
+            "guide": desc.replace("\n", " ")[:120],
+            "search_comp": tname,
+        })
+
+    # 5. Live Hero-Augment Trap Audit: surface ALL D/C-tier hero augs dynamically so players never get baited!
+    weak_notes = []
+    for avg_p, hero_nm, aug_nm, st in sorted(hero_hits, key=lambda x: -x[0]):
+        if avg_p >= 4.55:
+            weak_notes.append(f"{hero_nm}「{aug_nm}」均排{avg_p:.2f}/前四{st.top4_rate:.0f}%({st.tier})")
+    if weak_notes:
+        out.append({
+            "tag": "⚠️ 冷门专属避坑监控",
+            "title": f"当前 {len(weak_notes)} 个英雄专属实测偏弱（实时自动校准）",
+            "stats": " · ".join(weak_notes[:4]),
+            "precondition": "以上专属强化当前高分段均值全在 4.6~6.3（D/C 级），严禁裸拿！若后续热补丁加强，每小时实时同步会自动把它们升到顶部「SS/S 英雄专属」。",
+            "guide": "完整清单见下方「冷门/专属」列表（已按实时大师+数据自动标级：凯南 SS 3.21 居首，伊莉丝/奥拉夫/鳄鱼/安妮/莉莉娅均已降级标红）。",
+            "search_comp": "凯南强化专属",
+        })
+
+    return out or list(SLEEPER_SPOTLIGHTS)
 
