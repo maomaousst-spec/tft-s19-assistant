@@ -588,10 +588,11 @@ class S19RatingEngine:
             for h in it.best_holders:
                 item_holder_apis.setdefault(h.api_name, []).append(it.equip.name)
 
-        tier_bonus = {"SS": 10.0, "S": 7.0, "A": 4.0, "B": 1.5, "C": 0.0, "D": -2.0}
+        tier_bonus = {"SS": 12.0, "S": 8.0, "A": 4.5, "B": 1.0, "C": -3.0, "D": -12.0}
         recs: List[CompRecommendation] = []
 
         for comp in self.all_comps:
+            is_hero_aug = "强化专属" in (comp.name or "")
             score = tier_bonus.get(comp.tier, 0.0)
             reasons: List[str] = []
 
@@ -615,7 +616,14 @@ class S19RatingEngine:
             hit_augs = [
                 aug_by_id[x] for x in comp.augments_recomm if x in aug_by_id
             ]
-            if hit_augs:
+            # Hero-augment comps (强化专属) are UNPLAYABLE unless their signature hero augment is actually offered!
+            if is_hero_aug:
+                sig_id = comp.augments_recomm[0] if comp.augments_recomm else ""
+                if not sig_id or sig_id not in aug_by_id:
+                    continue
+                score += 65.0
+                reasons.append(f"🔥专属海克斯:{aug_by_id[sig_id]}")
+            elif hit_augs:
                 score += 28.0 * len(hit_augs)
                 reasons.append(f"优先符文:{'/'.join(dict.fromkeys(hit_augs))}")
             else:
@@ -669,15 +677,17 @@ class S19RatingEngine:
             if reasons:
                 if comp.source == "表格导入":
                     score += 3.0
-                elif comp.source == "官方严选":
-                    score += 2.0
+                if getattr(comp, "is_niche_override", False) and not hit_augs:
+                    score -= 18.0
+                if "[慎玩陷阱]" in (comp.name or "") or "[版本陷阱]" in (comp.name or ""):
+                    score -= 22.0
                 recs.append(CompRecommendation(comp=comp, score=score, reasons=reasons))
 
         recs.sort(key=lambda r: r.score, reverse=True)
         return recs[:25]
 
 
-def _clean_ocr_text(s: str) -> str:
+def _clean_ocr_text(s: str, keep_plus: bool = False) -> str:
     txt = str(s or "")
     # Normalize Unicode Roman numerals so 珠光莲花Ⅱ / 珠光莲花Ⅰ match 珠光莲花 II / I cleanly
     txt = (
@@ -685,7 +695,10 @@ def _clean_ocr_text(s: str) -> str:
         .replace("Ⅱ", "ii").replace("ⅱ", "ii")
         .replace("Ⅰ", "i").replace("ⅰ", "i")
     )
-    txt = re.sub(r"[\s·•【】\[\]()（）:：\-—_+/\\|,.，。!！?？]+", "", txt).lower()
+    if keep_plus:
+        txt = re.sub(r"[\s·•【】\[\]()（）:：\-—_/\\|,.，。!！?？]+", "", txt).lower()
+    else:
+        txt = re.sub(r"[\s·•【】\[\]()（）:：\-—_+/\\|,.，。!！?？]+", "", txt).lower()
     # Normalize common RapidOCR slips on trailing Roman numerals after CJK (e.g. 珠光莲花11 -> 珠光莲花ii, 珠光莲花1 -> 珠光莲花i)
     txt = re.sub(r"(?<=[\u4e00-\u9fff])(?:111|lll)$", "iii", txt)
     txt = re.sub(r"(?<=[\u4e00-\u9fff])(?:11|ll|2)$", "ii", txt)
@@ -698,54 +711,108 @@ def _is_cjk(s: str) -> bool:
 
 
 def _roman_suffix(s: str) -> str:
+    # Match Roman tier suffixes after CJK or space-stripped English/ASCII words (e.g. 珠光莲花ii, dropii, jeweledlotusii)
     m = re.search(r"(?<=[\u4e00-\u9fff])(iii|ii|i)$", s)
-    return m.group(1) if m else ""
+    if m:
+        return m.group(1)
+    m2 = re.search(r"(?<=[a-z])(iii|ii)$", s)
+    if m2:
+        return m2.group(1)
+    return ""
+
+
+def _strip_radiant_prefix(s: str) -> str:
+    return re.sub(r"^(?:光明版|棱彩版|光明|璀璨|radiant)", "", s)
+
+
+def _looks_like_description_sentence(raw_text: str) -> bool:
+    """Reject multi-clause augment/item description prose before fuzzy matching (exact matches run first!)."""
+    s = str(raw_text or "").strip()
+    if any(p in s for p in ("。", "战斗开始", "每回合", "立刻获得", "获得1个", "在此之后", "当你", "你的弈子", "友军")):
+        return True
+    if _is_cjk(s):
+        return len(s) >= 18
+    return len(s) >= 34
+
+
+def _fuzzy_match_score(ocr_clean: str, target_clean: str) -> float:
+    """Return match confidence in [0.0, 1.0] (0.0 = no match), with strict Roman/digit/prefix guards."""
+    if not ocr_clean or not target_clean:
+        return 0.0
+    if ocr_clean == target_clean:
+        return 1.0
+
+    # Never let different Roman tiers cross-match (e.g. 珠光莲花i != 珠光莲花ii, drop != dropii)
+    o_rom = _roman_suffix(ocr_clean)
+    t_rom = _roman_suffix(target_clean)
+    if o_rom != t_rom and (o_rom or t_rom):
+        # Allow bare CJK without Roman suffix ONLY to match tier I (e.g. OCR missed trailing 'I' on 珠光莲花 I)
+        if not (o_rom == "" and t_rom == "i" and ocr_clean == target_clean[:-1]):
+            return 0.0
+
+    # Never let different embedded digits cross-match (e.g. 获得21金币 != 获得28金币, 等级2 != 等级3)
+    o_nums = re.findall(r"\d+", ocr_clean)
+    t_nums = re.findall(r"\d+", target_clean)
+    if (o_nums or t_nums) and o_nums != t_nums:
+        return 0.0
+
+    # Strip shared Radiant prefix ("光明版"/"棱彩版") before fuzzy comparison so Radiant items never collide on prefix!
+    o_core = _strip_radiant_prefix(ocr_clean)
+    t_core = _strip_radiant_prefix(target_clean)
+    if (o_core != ocr_clean) != (t_core != target_clean):
+        # One has Radiant prefix and the other does not -> never cross-match
+        return 0.0
+    if o_core and t_core:
+        ocr_cmp, tgt_cmp = o_core, t_core
+    else:
+        ocr_cmp, tgt_cmp = ocr_clean, target_clean
+
+    if ocr_cmp == tgt_cmp:
+        return 0.99
+
+    n_t = len(tgt_cmp)
+    n_o = len(ocr_cmp)
+
+    # Substring match ONLY when length difference is small (blocks short names matching inside long descriptions!)
+    if tgt_cmp in ocr_cmp and n_t >= 2 and (n_o - n_t) <= 3:
+        return 0.92 - (n_o - n_t) * 0.03
+
+    if _is_cjk(tgt_cmp):
+        tc = Counter(tgt_cmp)
+        oc = Counter(ocr_cmp)
+        common = sum((tc & oc).values())
+        # Strict 1-char OCR slip tolerance for >= 4 char Chinese names (e.g. 黄昏圣质 -> 黄昏圣盾)
+        if n_t >= 4 and abs(n_o - n_t) <= 1 and common >= n_t - 1:
+            # Guard 4-char template pairs where the single differing char is the ONLY distinguishing keyword
+            # (e.g. 杖之工匠 vs 剑之工匠 vs 带之工匠, 红霸符 vs 蓝霸符 -> exact match already handled above;
+            #  fuzzy still returns lower score 0.80 so any exact match always wins!)
+            return 0.80 + (common / max(n_t, n_o)) * 0.08
+        # 1-2 char OCR slip on >= 5 char Chinese names with matching first-2 AND last-1 chars (AFTER Radiant prefix strip!)
+        if n_t >= 5 and n_o >= 4 and abs(n_o - n_t) <= 2:
+            if ocr_cmp[:2] == tgt_cmp[:2] and ocr_cmp[-1] == tgt_cmp[-1] and common >= n_t - 2:
+                return 0.76 + (common / max(n_t, n_o)) * 0.08
+        if n_t >= 4 and n_o >= n_t - 1 and abs(n_o - n_t) <= 2:
+            ratio = common / max(n_t, n_o)
+            if ratio >= 0.82:
+                return 0.72 + ratio * 0.08
+        return 0.0
+
+    # English / ASCII: strict sequence similarity
+    if n_t >= 5 and abs(n_o - n_t) <= 3:
+        from difflib import SequenceMatcher
+        ratio = SequenceMatcher(None, ocr_cmp, tgt_cmp).ratio()
+        if ratio >= 0.86:
+            return ratio * 0.90
+    return 0.0
 
 
 def _fuzzy_match_name(ocr_clean: str, target_clean: str) -> bool:
-    if not ocr_clean or not target_clean:
-        return False
-    # Never let Roman tier I falsely match tier II / III (e.g. 珠光莲花i MUST NOT match 珠光莲花ii!)
-    o_rom = _roman_suffix(ocr_clean)
-    t_rom = _roman_suffix(target_clean)
-    if o_rom and t_rom and o_rom != t_rom:
-        return False
-    if target_clean in ocr_clean:
-        # Guard against target="珠光莲花i" substring-matching ocr="珠光莲花ii"
-        if t_rom and o_rom and o_rom != t_rom:
-            return False
-        return True
-    n_t = len(target_clean)
-    n_o = len(ocr_clean)
-    if _is_cjk(target_clean):
-        # Use multiset (Counter) intersection so duplicate chars like 'ii' are never double-counted
-        tc = Counter(target_clean)
-        oc = Counter(ocr_clean)
-        common = sum((tc & oc).values())
-        # Allow 1-character OCR slip for >= 4 char Chinese names (e.g. 黄昏圣质 -> 黄昏圣盾)
-        if n_t >= 4 and abs(n_o - n_t) <= 1:
-            if common >= n_t - 1:
-                return True
-        # Allow 1-2 char slip on >= 5 char Chinese names with matching prefix+suffix (e.g. 纳沃乐刃 -> 纳沃利迅刃)
-        if n_t >= 5 and n_o >= 3 and abs(n_o - n_t) <= 2:
-            if ocr_clean[:2] == target_clean[:2] and ocr_clean[-1] == target_clean[-1]:
-                if common >= 3:
-                    return True
-        if n_t >= 3 and n_o >= n_t - 1:
-            if common / n_t >= 0.8 and abs(n_o - n_t) <= 3:
-                return True
-        return False
-    # English / ASCII: strict sequence similarity (prevents random words matching English item/augment names!)
-    if n_t >= 5 and abs(n_o - n_t) <= 3:
-        from difflib import SequenceMatcher
-        if SequenceMatcher(None, ocr_clean, target_clean).ratio() >= 0.85:
-            return True
-    return False
+    return _fuzzy_match_score(ocr_clean, target_clean) >= 0.75
 
 
 # Wide, safe normalized screen bands for Augment (mid) & Anvil (bottom) detection across 720p..4K
 AUG_STRIP_NORM: Tuple[float, float, float, float] = (0.12, 0.30, 0.88, 0.60)
-ANVIL_STRIP_NORM: Tuple[float, float, float, float] = (0.16, 0.84, 0.84, 0.98)
+ANVIL_STRIP_NORM: Tuple[float, float, float, float] = (0.16, 0.78, 0.84, 0.98)
 _FAST_MAX_SIDE = 960
 
 
@@ -758,7 +825,9 @@ class ScreenOCRAnalyzer:
         self._init_error: str = ""
         self._ocr_lock = threading.Lock()
         self._tables_ds_key: Tuple[int, int] = (0, 0)
+        self._aug_exact: Dict[str, Augment] = {}
         self._aug_pairs: List[Tuple[Augment, str]] = []
+        self._eq_exact: Dict[str, Equip] = {}
         self._eq_pairs: List[Tuple[Equip, str]] = []
         self._trait_pairs: List[Tuple[Trait, str]] = []
         self._champ_pairs: List[Tuple[Champion, str]] = []
@@ -812,27 +881,46 @@ class ScreenOCRAnalyzer:
             "羁绊树": ("纹章树",),
             "DD街区": ("嘀嘀街区",),
         }
+        aug_exact: Dict[str, Augment] = {}
         for a in unique_augs.values():
+            cn_plus = _clean_ocr_text(a.name, keep_plus=True)
             cn = _clean_ocr_text(a.name)
+            if len(cn_plus) >= 2:
+                aug_exact[cn_plus] = a
             if len(cn) >= 2:
+                # Prefer base non-'+' variant for bare key when both exist (e.g. 闪若金鳞 vs 闪若金鳞+)
+                if cn not in aug_exact or (not a.name.endswith("+") and aug_exact[cn].name.endswith("+")):
+                    aug_exact[cn] = a
                 aug_pairs.append((a, cn))
             for al in extra_ocr_aliases.get(a.name, ()):
                 acl = _clean_ocr_text(al)
                 if len(acl) >= 2 and acl != cn:
+                    aug_exact.setdefault(acl, a)
                     aug_pairs.append((a, acl))
+            en_plus = _clean_ocr_text(a.en_name, keep_plus=True)
             en = _clean_ocr_text(a.en_name)
+            if len(en_plus) >= 4:
+                aug_exact[en_plus] = a
             if len(en) >= 4 and en != cn:
+                if en not in aug_exact or (not a.name.endswith("+") and aug_exact[en].name.endswith("+")):
+                    aug_exact[en] = a
                 aug_pairs.append((a, en))
         aug_pairs.sort(key=lambda x: len(x[1]), reverse=True)
 
-        special_equips = [e for e in ds.equips.values() if e.is_show and (e.item_type in ("3", "6"))]
+        special_equips = [
+            e for e in ds.equips.values()
+            if e.is_show and (e.item_type in ("3", "6")) and "宝箱" not in e.name
+        ]
+        eq_exact: Dict[str, Equip] = {}
         eq_pairs: List[Tuple[Equip, str]] = []
         for e in special_equips:
             cn = _clean_ocr_text(e.name)
             if len(cn) >= 2:
+                eq_exact[cn] = e
                 eq_pairs.append((e, cn))
             en = _clean_ocr_text(e.en_name)
             if len(en) >= 4 and en != cn:
+                eq_exact[en] = e
                 eq_pairs.append((e, en))
         eq_pairs.sort(key=lambda x: len(x[1]), reverse=True)
 
@@ -856,7 +944,9 @@ class ScreenOCRAnalyzer:
                 champ_pairs.append((ch, en))
         champ_pairs.sort(key=lambda x: len(x[1]), reverse=True)
 
+        self._aug_exact = aug_exact
         self._aug_pairs = aug_pairs
+        self._eq_exact = eq_exact
         self._eq_pairs = eq_pairs
         self._trait_pairs = trait_pairs
         self._champ_pairs = champ_pairs
@@ -902,6 +992,48 @@ class ScreenOCRAnalyzer:
                     out.append((txt.strip(), full_cx, full_ty))
         return out
 
+    def _match_best_augment(self, raw_text: str) -> Optional[Augment]:
+        ct_plus = _clean_ocr_text(raw_text, keep_plus=True)
+        if len(ct_plus) < 2:
+            return None
+        # Pass 1: O(1) exact match FIRST (handles names with commas/colons like 战时补给：反曲之弓 / 不侦察，不变阵 & long EN names!)
+        if ct_plus in self._aug_exact:
+            return self._aug_exact[ct_plus]
+        ct = _clean_ocr_text(raw_text)
+        if ct in self._aug_exact:
+            return self._aug_exact[ct]
+        # Reject description prose BEFORE fuzzy fallback
+        if _looks_like_description_sentence(raw_text):
+            return None
+        # Pass 2: Best-score fuzzy match across all candidates (never blindly accept first list hit!)
+        best_aug: Optional[Augment] = None
+        best_sc = 0.0
+        for aug, target in self._aug_pairs:
+            sc = _fuzzy_match_score(ct, target)
+            if sc > best_sc:
+                best_sc = sc
+                best_aug = aug
+        return best_aug if best_sc >= 0.76 else None
+
+    def _match_best_equip(self, raw_text: str) -> Optional[Equip]:
+        ct = _clean_ocr_text(raw_text)
+        if len(ct) < 2:
+            return None
+        # Pass 1: O(1) exact match FIRST
+        if ct in self._eq_exact:
+            return self._eq_exact[ct]
+        if _looks_like_description_sentence(raw_text):
+            return None
+        # Pass 2: Best-score fuzzy match (with Radiant prefix stripping so 光明版无尽之刃 never hits 光明版死亡之刃!)
+        best_eq: Optional[Equip] = None
+        best_sc = 0.0
+        for eq, target in self._eq_pairs:
+            sc = _fuzzy_match_score(ct, target)
+            if sc > best_sc:
+                best_sc = sc
+                best_eq = eq
+        return best_eq if best_sc >= 0.76 else None
+
     def _match_augments_and_items(
         self,
         center_hits: List[Tuple[str, float, float]],
@@ -914,16 +1046,10 @@ class ScreenOCRAnalyzer:
         matched_augs: List[Tuple[float, float, Augment]] = []
         seen_aug_names: Set[str] = set()
         for txt, cx, ty in center_hits:
-            ct = _clean_ocr_text(txt)
-            if len(ct) < 2:
-                continue
-            for aug, target in self._aug_pairs:
-                if aug.name in seen_aug_names:
-                    continue
-                if _fuzzy_match_name(ct, target):
-                    matched_augs.append((cx, ty, aug))
-                    seen_aug_names.add(aug.name)
-                    break
+            aug = self._match_best_augment(txt)
+            if aug and aug.name not in seen_aug_names:
+                matched_augs.append((cx, ty, aug))
+                seen_aug_names.add(aug.name)
         matched_augs.sort(key=lambda x: x[0])
         det_augs: List[AugmentAnalysis] = []
         for cx, ty, aug in matched_augs[:4]:
@@ -934,16 +1060,10 @@ class ScreenOCRAnalyzer:
         matched_items: List[Tuple[float, float, Equip]] = []
         seen_eq: Set[str] = set()
         for txt, cx, ty in center_hits + extra_item_hits:
-            ct = _clean_ocr_text(txt)
-            if len(ct) < 2:
-                continue
-            for eq, target in self._eq_pairs:
-                if eq.api_name in seen_eq:
-                    continue
-                if _fuzzy_match_name(ct, target):
-                    matched_items.append((cx, ty, eq))
-                    seen_eq.add(eq.api_name)
-                    break
+            eq = self._match_best_equip(txt)
+            if eq and eq.api_name not in seen_eq:
+                matched_items.append((cx, ty, eq))
+                seen_eq.add(eq.api_name)
         matched_items.sort(key=lambda x: x[0])
         det_items: List[SpecialItemAnalysis] = []
         for cx, ty, eq in matched_items[:5]:
@@ -1072,8 +1192,33 @@ class ScreenOCRAnalyzer:
         top_hits = self._ocr_crop(img_rgb, (0.35, 0.02, 0.76, 0.18), max_width=520)
 
         res.raw_texts = [t for t, _, _ in center_hits + trait_hits + shop_hits + inspect_hits + top_hits]
-        res.detected_augments, res.detected_items = self._match_augments_and_items(
+        raw_augs, raw_items = self._match_augments_and_items(
             center_hits, shop_hits, ds, rating_engine, current_comp
+        )
+        # Apply same strict horizontal choice-row filter so side drawers & stray tooltips never hijack Ctrl+5!
+        res.detected_augments = self._filter_horizontal_choice_row(
+            raw_augs,
+            x_min=0.16,
+            x_max=0.84,
+            y_min=0.30,
+            y_max=0.65,
+            max_y_spread=0.06,
+            min_x_gap=0.135,
+            center_span_lo=0.56,
+            center_span_hi=0.44,
+            max_cards=3,
+        )
+        res.detected_items = self._filter_horizontal_choice_row(
+            raw_items,
+            x_min=0.20,
+            x_max=0.80,
+            y_min=0.30,
+            y_max=0.98,
+            max_y_spread=0.06,
+            min_x_gap=0.09,
+            center_span_lo=0.58,
+            center_span_hi=0.42,
+            max_cards=4,
         )
 
         # Detect opening encounter banner (e.g. 顶流明星)

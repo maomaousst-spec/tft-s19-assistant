@@ -333,7 +333,7 @@ class MetaTierDialog(QDialog):
 
         r1.addSpacing(12)
         self._tier_btns: Dict[str, QPushButton] = {}
-        for tr in ("全部", "SS", "S", "A", "B", "C"):
+        for tr in ("全部", "SS", "S", "A", "B", "C", "D"):
             b = QPushButton(tr)
             b.setFixedHeight(24)
             b.setStyleSheet("font-size: 11px; padding: 1px 7px;")
@@ -461,7 +461,10 @@ class MetaTierDialog(QDialog):
                 equips = [e for e in self.ds.equips.values() if e.is_show and (e.item_type == "5" or e.is_emblem)]
             else:
                 target_type = "6" if self._tab == "神器" else "3"
-                equips = [e for e in self.ds.equips.values() if e.is_show and e.item_type == target_type]
+                equips = [
+                    e for e in self.ds.equips.values()
+                    if e.is_show and e.item_type == target_type and "宝箱" not in e.name
+                ]
             rated_it = [self.engine.rate_special_item(e, self.current_comp) for e in equips]
             rated_it.sort(key=lambda x: (-x.score, x.avg_placement or 9.9, x.equip.name))
             shown_it = []
@@ -504,8 +507,9 @@ class MetaTierDialog(QDialog):
                     stl.setStyleSheet("color: #7AD7FF; font-size: 10px; font-weight: 600; border: none; background: transparent;")
                     cl.addWidget(stl)
                 if it.matching_comps and self._tab in ("纹章", "光明装备"):
+                    import re as _re
                     c_nms = " / ".join(
-                        (mc.name.split("】")[0].replace("【", "") if "】" in mc.name else mc.name[:10])
+                        _re.sub(r"^【[^】]+】\s*", "", mc.name).replace(" [表]", "").strip()[:12]
                         for mc in it.matching_comps[:3]
                     )
                     mcl = QLabel(("Fit Comps: " if is_en() else "适配阵容：") + c_nms)
@@ -588,6 +592,7 @@ class _FloatingChoicePill(QFrame):
 
     def set_augment(self, a: AugmentAnalysis, is_best: bool) -> None:
         self._clear()
+        self.setMaximumWidth(360)
         is_bis = bool(getattr(a, "is_comp_bis", False))
         if is_best:
             bg = "rgba(20, 48, 42, 240)"
@@ -644,7 +649,7 @@ class _FloatingChoicePill(QFrame):
             f"QFrame {{ background: {'rgba(36, 44, 24, 238)' if is_best else 'rgba(14, 22, 32, 232)'}; "
             f"border: {'2px solid #FFD659' if is_best else '1.5px solid #C8AA6E'}; border-radius: 7px; }}"
         )
-        self.setMaximumWidth(226)
+        self.setMaximumWidth(240)
         r1 = QHBoxLayout()
         r1.setSpacing(4)
         r1.addWidget(_make_tier_badge(it.tier))
