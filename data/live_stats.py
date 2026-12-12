@@ -453,6 +453,15 @@ class LiveMetaStatsFetcher:
                 continue
         out["hotfix_guides"] = self._pick_newer_hotfix(remote_hf, local_hf)
 
+        # 4. Also hot-sync real TFTAcademy + MetaTFT positioning snapshot via jsDelivr CDN (works in China!)
+        try:
+            from data.pro_boards import refresh_pro_boards_snapshot_from_cdn
+            from data.formations import get_pro_boards_snapshot
+            if refresh_pro_boards_snapshot_from_cdn(self.base_dir):
+                get_pro_boards_snapshot(force_reload=True)
+        except Exception:
+            pass
+
         return out
 
     def _parse_payload(self, raw: Dict[str, Any]) -> LiveMetaStats:

@@ -1722,6 +1722,10 @@ class BottomRightWindow(QWidget):
         else:
             members = self._comp.members
             note = self._comp.location_info
+            from data.formations import get_final_board_provenance
+            prov = get_final_board_provenance(self._ds, self._comp)
+            if prov:
+                note = f"{prov}\n{note}" if note else prov
             if self._unlock95_members and self._unlock95_note:
                 unlock_short = (
                     "Tip: Switch to [Unlock95] to view & copy the 9-trait Smeech unlock board!"
