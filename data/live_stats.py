@@ -500,8 +500,39 @@ class LiveMetaStatsFetcher:
                 bayes_avg=b_avg,
                 top_units=holders,
             )
+        # Mirror JCC/Maomi item names to official PC TFT Chinese names so Equip Search & Artifact/Radiant OCR
+        # never miss high-sample core items (饮血剑/窃贼手套/死亡之帽/巨人杀手/死亡之刃/死亡蔑视/棱彩版冕卫 等)!
+        pc_item_aliases = {
+            "饮血剑": "汲取剑",
+            "窃贼手套": "秘法手套",
+            "灭世者的死亡之帽": "班克斯的魔法帽",
+            "巨人杀手": "巨人捕手",
+            "死亡之刃": "锐利之刃",
+            "死亡蔑视": "死亡之蔑",
+            "光明版饮血剑": "光明版汲取剑",
+            "光明版窃贼手套": "光明版秘法手套",
+            "光明版灭世者的死亡之帽": "光明版班克斯的魔法帽",
+            "光明版巨人杀手": "光明版巨人捕手",
+            "光明版死亡之刃": "光明版锐利之刃",
+            "棱彩版冕卫": "光明版冕卫",
+        }
+        for pc_nm, live_nm in pc_item_aliases.items():
+            if pc_nm not in stats.items_by_name and live_nm in stats.items_by_name:
+                src_st = stats.items_by_name[live_nm]
+                stats.items_by_name[pc_nm] = LiveItemStat(
+                    name=pc_nm,
+                    category=src_st.category,
+                    tier=src_st.tier,
+                    avg_placement=src_st.avg_placement,
+                    top4_rate=src_st.top4_rate,
+                    win_rate=src_st.win_rate,
+                    samples=src_st.samples,
+                    pick_rate=src_st.pick_rate,
+                    bayes_avg=src_st.bayes_avg,
+                    top_units=list(src_st.top_units),
+                )
         for uname, imap in (raw.get("unit_items") or {}).items():
-            stats.unit_items[uname] = {
+            u_map = {
                 iname: LiveUnitItemStat(
                     item_name=iname,
                     avg_rank=float(st.get("avg_rank") or 4.5),
@@ -511,6 +542,17 @@ class LiveMetaStatsFetcher:
                 )
                 for iname, st in imap.items()
             }
+            for pc_nm, live_nm in pc_item_aliases.items():
+                if pc_nm not in u_map and live_nm in u_map:
+                    src_u = u_map[live_nm]
+                    u_map[pc_nm] = LiveUnitItemStat(
+                        item_name=pc_nm,
+                        avg_rank=src_u.avg_rank,
+                        delta=src_u.delta,
+                        necessity=src_u.necessity,
+                        play_rate=src_u.play_rate,
+                    )
+            stats.unit_items[uname] = u_map
         stats.meta_comp_rows = list(raw.get("meta_comp_rows") or [])
         stats.hotfix_guides = self._pick_newer_hotfix(
             raw.get("hotfix_guides"),
@@ -968,7 +1010,12 @@ def _apply_daily_hotfix_meta(canonical: List[Any], ds, live_stats: Optional[Live
                         continue
                     new_eqs = [e for e in (_resolve_eq(x) for x in item_ov[ch.display_name]) if e]
                     if new_eqs:
-                        m.items = new_eqs[:3]
+                        final_eqs = new_eqs[:3]
+                        m.items = final_eqs
+                        # Sync locked_items & purge duplicates from backup_items so badges/backups never contradict!
+                        kept_locks = [x for x in (m.locked_items or []) if x in final_eqs]
+                        m.locked_items = kept_locks or final_eqs[:1]
+                        m.backup_items = [b for b in (m.backup_items or []) if b not in final_eqs]
                         m.is_carry = True
             break
 
