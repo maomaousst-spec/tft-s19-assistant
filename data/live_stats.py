@@ -166,21 +166,28 @@ def _compute_item_tier(category: str, avg_p: float, samples: int) -> str:
 
 
 def _compute_augment_tier(avg_p: float, best_raw_tier: str, samples: int) -> str:
-    # Respect data-computed tier from live snapshot, promoting dominant S-tier outliers to SS
+    # Apply gentle Bayesian shrinkage (K=45, prior=4.45) so tiny-sample outliers (e.g. n=30) don't inflate to SS,
+    # while real dominant low-sample S19 augments (e.g. 他是电 他是光 2.57 @ n=176) aren't stuck at Maomi's unrated 'B'!
+    b = (avg_p * max(samples, 1) + 4.45 * 45.0) / (max(samples, 1) + 45.0)
     t = best_raw_tier.upper().strip()
-    if t == "S" and avg_p <= 3.72 and samples >= 250:
+    if t == "S" and b <= 3.75 and samples >= 120:
         return "SS"
+    # Ignore Maomi's unrated placeholder 'B' when empirical Bayesian avg strongly contradicts it
+    if t == "B" and samples >= 50 and (b <= 4.12 or b >= 4.88):
+        t = ""
     if t in ("SS", "S", "A", "B", "C", "D"):
         return t
-    if avg_p <= 3.75 and samples >= 200:
+    if b <= 3.72 and samples >= 120:
         return "SS"
-    if avg_p <= 4.05:
+    if b <= 4.10:
         return "S"
-    if avg_p <= 4.32:
+    if b <= 4.34:
         return "A"
-    if avg_p <= 4.58:
+    if b <= 4.60:
         return "B"
-    return "C"
+    if b <= 4.88:
+        return "C"
+    return "D"
 
 
 class LiveMetaStatsFetcher:
@@ -310,7 +317,7 @@ class LiveMetaStatsFetcher:
                             avg_p = float(ar.get("avg_placement") or 4.5)
                             top4 = float(ar.get("top4_rate") or 0.5) * 100.0
                             win = float(ar.get("win_rate") or 0.12) * 100.0
-                            raw_t = str(ar.get("tier") or "")
+                            raw_t = str(ar.get("tier") or "") if ar.get("rated", True) is not False else ""
                         else:
                             src_rows = stage_rows or rows
                             tot_n = sum(int(x.get("samples") or 0) for x in src_rows)
@@ -473,13 +480,15 @@ class LiveMetaStatsFetcher:
             pc_match_count=int(raw.get("pc_match_count") or 0),
         )
         for nm, v in (raw.get("augments") or {}).items():
+            avg_p_a = float(v.get("avg_placement") or 4.5)
+            smp_a = int(v.get("samples") or 0)
             stats.augments_by_name[nm] = LiveAugmentStat(
                 name=nm,
-                tier=str(v.get("tier") or "B"),
-                avg_placement=float(v.get("avg_placement") or 4.5),
+                tier=_compute_augment_tier(avg_p_a, str(v.get("tier") or ""), smp_a),
+                avg_placement=avg_p_a,
                 top4_rate=float(v.get("top4_rate") or 50.0),
                 win_rate=float(v.get("win_rate") or 12.0),
-                samples=int(v.get("samples") or 0),
+                samples=smp_a,
                 stage_summary=str(v.get("stage_summary") or ""),
             )
         rec_tot = max(1, stats.record_count)

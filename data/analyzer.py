@@ -369,6 +369,27 @@ class S19RatingEngine:
             stage_s = ""
             data_src = "官方推荐估算"
 
+        # Selection-bias / survivorship-bias calibration for delayed or high-HP conditional augments!
+        # E.g. 金蛋 (4-2, 11-turn delay, 0 immediate combat power): weak/low-HP players reroll it away,
+        # inflating raw avg_placement to ~3.3-3.6 — cap blind tier & surface an unmistakable warning!
+        _tier_ord_bias = {"SS": 0, "S": 1, "A": 2, "B": 3, "C": 4, "D": 5}
+        _bias_rules = {
+            "金蛋": ("A", 18.0, "⚠️【幸存者偏差·看血量】4-2 强延时 0 战力，仅 70+ 血稳锁血顺风局强；残血盲拿易未孵化速八！"),
+            "武者之心，灭而后生": ("A", 14.0, "⚠️【选择偏差·看血量】需连输 3 场才收满 5 费+散件，仅高血量(60+血)敢吃连败时强，残血慎拿！"),
+            "后期专家": ("B", 14.0, "⚠️【延时经济·幸存者偏差】到 9 级才给 27 金，前面全程白板！仅高血连胜稳上 9 局可拿。"),
+            "不侦察，不变阵": ("A", 12.0, "⚠️【锁棋盘·选择偏差】上场后不可下场/出售，仅 2-1 已天胡成套赌阵骨架时强，杂牌局慎拿！"),
+            "棱彩巡演：离子火花": ("A", 10.0, "⚠️【高门槛任务·选择偏差】需稳开 7 离子撑满 10 回合收签名，没提前来牌或低血量慎拿！"),
+            "离子火花棱彩巡回+": ("A", 10.0, "⚠️【高门槛任务·选择偏差】需稳开 7 离子撑满 10 回合收签名，没提前来牌或低血量慎拿！"),
+            "棱彩巡演：五杀乐队": ("B", 8.0, "⚠️【高门槛任务·选择偏差】需稳开 7 五杀并冲 10 级完成任务，无五杀转或低血量慎拿！"),
+        }
+        bias_hit = _bias_rules.get(aug.name) or _bias_rules.get(aug.name.rstrip("+").strip())
+        if bias_hit:
+            cap_tier, pen_score, warn_msg = bias_hit
+            if _tier_ord_bias.get(tier, 3) < _tier_ord_bias[cap_tier]:
+                tier = cap_tier
+            score = max(48.0, score - pen_score)
+            fit_note = f"{warn_msg} | {fit_note}" if fit_note else warn_msg
+
         desc_short = aug.description.replace("\n", " ")
         if len(desc_short) > 64:
             desc_short = desc_short[:64] + "…"

@@ -637,7 +637,11 @@ class _FloatingChoicePill(QFrame):
 
         if a.current_comp_fit:
             fl = QLabel(a.current_comp_fit)
-            fl.setStyleSheet("color: #FFD659; font-size: 10px; font-weight: 700; border: none; background: transparent;")
+            fl.setWordWrap(True)
+            is_warn = a.current_comp_fit.startswith("⚠️")
+            fl.setStyleSheet(
+                f"color: {'#FF9E57' if is_warn else '#FFD659'}; font-size: 10px; font-weight: 700; border: none; background: transparent;"
+            )
             self._lay.addWidget(fl)
 
         self._lay.activate()
