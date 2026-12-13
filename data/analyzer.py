@@ -572,38 +572,178 @@ class S19RatingEngine:
         inspected_champion: Optional[Champion] = None,
         detected_encounter: str = "",
     ) -> List[CompRecommendation]:
-        """Rank all loaded S19 comps based on screen-detected traits, champions, augments, items, encounter & inspected unit."""
+        """Rank all loaded S19 comps based on screen-detected traits, champions, augments, items, encounter & inspected unit.
+
+        Uses real live meta strength (Hot vs Niche + live avg_rank) plus semantic augment synergy
+        (granted Shimmerscale/Ornn artifacts -> live top holders, trait emblems, reroll vs Fast-8/9 econ,
+        AD/AP combat profile), weighted by each offered augment's live tier so C/D traps never hijack SS/S offers!
+        """
+        from data.live_stats import classify_comp_bucket
+
         trait_ids = {t.api_name for t in traits}
         trait_names = {t.api_name: t.name for t in traits}
         champ_apis = {c.api_name for c in champions}
         champ_names = {c.api_name: c.display_name for c in champions}
         inspected_api = inspected_champion.api_name if inspected_champion else ""
         inspected_tids = set(inspected_champion.all_trait_ids) if inspected_champion else set()
-        aug_ids = {a.augment.api_name for a in augments} | {a.augment.hex_id for a in augments}
-        aug_by_id = {}
+
+        aug_by_id: Dict[str, AugmentAnalysis] = {}
+        aug_by_base_name: Dict[str, AugmentAnalysis] = {}
         for a in augments:
-            aug_by_id[a.augment.api_name] = a.augment.name
-            aug_by_id[a.augment.hex_id] = a.augment.name
+            aug_by_id[a.augment.api_name] = a
+            if a.augment.hex_id:
+                aug_by_id[a.augment.hex_id] = a
+            base_nm = a.augment.name.rstrip("+").strip()
+            if base_nm:
+                aug_by_base_name[base_nm] = a
+
+        # Quality weight per offered augment: SS/S offers drive direction; C/D traps never hijack recommendations!
+        def _aug_quality_weight(aa: AugmentAnalysis) -> float:
+            if aa.avg_placement is not None and (aa.samples or 0) >= 30:
+                if aa.avg_placement <= 3.75:
+                    return 1.45
+                if aa.avg_placement <= 4.18:
+                    return 1.20
+                if aa.avg_placement <= 4.40:
+                    return 1.00
+                if aa.avg_placement <= 4.58:
+                    return 0.72
+                return 0.15
+            return {"SS": 1.40, "S": 1.18, "A": 1.00, "B": 0.75, "C": 0.25, "D": 0.12}.get(aa.tier, 0.85)
+
+        # Build live artifact-holder index from BOTH anvil items AND artifact-granting augments (e.g. 金鳞精萃 / 闪若金鳞!)
         item_holder_apis: Dict[str, List[str]] = {}
+        detected_item_names: Set[str] = set()
         for it in items:
+            detected_item_names.add(it.equip.name)
             for h in it.best_holders:
                 item_holder_apis.setdefault(h.api_name, []).append(it.equip.name)
 
-        tier_bonus = {"SS": 12.0, "S": 8.0, "A": 4.5, "B": 1.0, "C": -3.0, "D": -12.0}
+        # Semantic augment signals extracted across ALL offered augments (covers all 344 S19 augments!)
+        all_trait_names = {tr.name for tr in self.ds.traits.values() if tr.name and len(tr.name) >= 2}
+        shimmer_art_pool = ("投机者之刃", "大亨之铠", "金币收集者", "御金师之杖")
+        granted_art_holders: Dict[str, List[Tuple[str, str, float, int]]] = {}  # champ_api -> [(art_name, aug_name, weight, max_slots)]
+        aug_trait_signals: Dict[str, Tuple[str, float]] = {}  # trait_name -> (aug_name, weight)
+        best_reroll_sig: Tuple[float, str] = (0.0, "")
+        best_econ_sig: Tuple[float, str] = (0.0, "")
+        best_ad_sig: Tuple[float, str] = (0.0, "")
+        best_ap_sig: Tuple[float, str] = (0.0, "")
+        best_art_forge_sig: Tuple[float, str] = (0.0, "")
+
+        reroll_kws = ("刷新", "D牌", "门票", "街区", "复制器", "福袋", "双排", "不侦察", "1费", "2费", "3星", "三星")
+        econ_kws = ("经验", "升级", "金币", "利息", "贷款", "人口", "连胜", "金鳞", "金蛋", "赌约", "资本利得", "财宝", "战利品")
+        ad_kws = ("大剑", "反曲之弓", "攻速", "攻击力", "物理", "暴击")
+        ap_kws = ("大棒", "法杖", "法力", "女神之泪", "法术强度", "技能暴击", "珠光莲花")
+
+        for aa in augments:
+            w = _aug_quality_weight(aa)
+            anm = aa.augment.name
+            desc = aa.augment.description or ""
+            full_txt = f"{anm} {desc}"
+
+            # 1) Artifact-granting augments (e.g. 金鳞精萃 -> 投机者之刃 + 大亨之铠; 闪若金鳞 -> 生成金币神器!)
+            granted_arts: List[str] = []
+            max_art_slots = 1
+            if any(k in anm for k in ("闪若金鳞", "金鳞精萃")) or "生成金币的神器" in desc:
+                if "投机者之刃" in desc or "大亨之铠" in desc:
+                    for art_nm in shimmer_art_pool:
+                        if art_nm in desc:
+                            granted_arts.append(art_nm)
+                    max_art_slots = min(2, len(granted_arts))
+                else:
+                    granted_arts.extend(shimmer_art_pool)
+                    max_art_slots = 1
+            else:
+                for b_nm in re.findall(r"【([^】]+)】", desc):
+                    if self.live_stats and b_nm in self.live_stats.items_by_name and self.live_stats.items_by_name[b_nm].category == "artifact":
+                        granted_arts.append(b_nm)
+            if granted_arts and self.live_stats and w >= 0.50:
+                for art_nm in dict.fromkeys(granted_arts):
+                    ist = self.live_stats.items_by_name.get(art_nm)
+                    if not ist:
+                        continue
+                    for hu in ist.top_units[:5]:
+                        if hu.samples >= 120 and hu.avg_placement <= 4.25:
+                            ch = self._find_champion_by_cn(hu.unit_name)
+                            if ch:
+                                granted_art_holders.setdefault(ch.api_name, []).append((art_nm, anm, w, max_art_slots))
+
+            # 2) Trait / Emblem augment signals (only non-trap augments!)
+            if w >= 0.50:
+                b_tr = {m.group(1) for m in re.finditer(r"【([^】]+)】", desc) if m.group(1) in all_trait_names}
+                for tn in all_trait_names:
+                    if tn in anm:
+                        b_tr.add(tn)
+                for tn in b_tr:
+                    prev = aug_trait_signals.get(tn)
+                    if not prev or w > prev[1]:
+                        aug_trait_signals[tn] = (anm, w)
+
+            # 3) Archetype signals (Reroll / Econ Fast-8-9 / AD / AP / Artifact Forge)
+            if w >= 0.50:
+                if any(k in full_txt for k in reroll_kws) and w > best_reroll_sig[0]:
+                    best_reroll_sig = (w, anm)
+                if any(k in full_txt for k in econ_kws) and w > best_econ_sig[0]:
+                    best_econ_sig = (w, anm)
+                if any(k in full_txt for k in ad_kws) and w > best_ad_sig[0]:
+                    best_ad_sig = (w, anm)
+                if any(k in full_txt for k in ap_kws) and w > best_ap_sig[0]:
+                    best_ap_sig = (w, anm)
+                if any(k in full_txt for k in ("神器锻造器", "便携锻炉", "活体锻炉", "随机神器")) and w > best_art_forge_sig[0]:
+                    best_art_forge_sig = (w, anm)
+
+        tier_bonus = {"SS": 22.0, "S": 16.0, "A": 10.0, "B": 1.0, "C": -6.0, "D": -16.0}
         recs: List[CompRecommendation] = []
 
         for comp in self.all_comps:
-            is_hero_aug = "强化专属" in (comp.name or "")
-            is_trait_excl = "[需专属]" in (comp.name or "")
+            cname = comp.name or ""
+            is_hero_aug = "强化专属" in cname
+            is_trait_excl = "[需专属]" in cname
+            is_emblem_gated = any(tag in cname for tag in ("[需五杀转]", "[KDA转上限]"))
+            is_artifact_gated = "[需神器" in cname
+            bucket = classify_comp_bucket(comp)
+
             score = tier_bonus.get(comp.tier, 0.0)
+            if comp.avg_rank is not None:
+                raw_avg_bonus = (4.50 - comp.avg_rank) * 18.0
+                # Never let ultra-rare niche survivorship-bias avg_rank (e.g. Lv10 Sona 3.37 at 0.9% pick) beat Hot meta kings!
+                if bucket == "niche":
+                    raw_avg_bonus = min(0.0, raw_avg_bonus)
+                score += max(-12.0, min(14.0, raw_avg_bonus))
             reasons: List[str] = []
+            sig_unlocked = False
+
+            # Precompute comp profile (traits, carries, damage profile, reroll vs fast8/9)
+            comp_apis = {m.champion_api for m in comp.members if m.champion_api in self.ds.champions}
+            comp_trait_by_name: Counter = Counter()
+            carry_apis: Set[str] = set()
+            is_reroll = False
+            max_carry_cost = 0
+            carry_item_names = ""
+            for m in comp.members:
+                ch = self.ds.champions.get(m.champion_api)
+                if not ch:
+                    continue
+                for tn in ch.all_traits:
+                    comp_trait_by_name[tn] += 1
+                if m.is_carry or m.items:
+                    carry_apis.add(m.champion_api)
+                    max_carry_cost = max(max_carry_cost, ch.cost)
+                    for e in m.items[:3]:
+                        if e in self.ds.equips:
+                            carry_item_names += " " + self.ds.equips[e].name
+                if m.is_three_star and ch.cost <= 3:
+                    is_reroll = True
+            is_fast89 = (not is_reroll) and (max_carry_cost >= 4 or len(comp_apis) >= 9)
+            is_ap_comp = sum(1 for k in ("珠光", "虚空", "莫雷洛", "蓝霸符", "灭世者", "纳什", "大天使") if k in carry_item_names) >= 2
+            is_ad_comp = sum(1 for k in ("无尽", "轻语", "海妖", "鬼索", "饮血", "泰坦", "斯特拉克", "死亡之刃") if k in carry_item_names) >= 2
 
             # 0. Inspected core champion (e.g. right-clicked 顶流明星 5-cost Zeri on bench!) -> top priority!
             if inspected_api:
-                comp_apis = {m.champion_api for m in comp.members}
                 if inspected_api in comp_apis:
                     score += 48.0
                     reasons.append(f"🌟 锁定核心:{inspected_champion.display_name}")
+                    sig_unlocked = True
                 elif inspected_tids:
                     shared_cnt = sum(
                         1 for m in comp.members
@@ -614,31 +754,99 @@ class S19RatingEngine:
                         score += 20.0 + shared_cnt * 3.0
                         reasons.append(f"适配核心:{inspected_champion.display_name}羁绊")
 
-            # 1. Augment match
-            hit_augs = [
-                aug_by_id[x] for x in comp.augments_recomm if x in aug_by_id
-            ]
-            # Hero-augment & Trait-exclusive comps are UNPLAYABLE unless their signature augment is actually offered!
+            # 1. Augment match (strict gating for Hero/Trait-exclusive + semantic synergy for ALL 344 augments!)
+            matched_recomm_augs: List[AugmentAnalysis] = []
+            for x in comp.augments_recomm:
+                aa = aug_by_id.get(x)
+                if aa is None and x in self.ds.augments:
+                    aa = aug_by_base_name.get(self.ds.augments[x].name.rstrip("+").strip())
+                if aa is not None and aa not in matched_recomm_augs:
+                    matched_recomm_augs.append(aa)
+
             if is_hero_aug:
                 sig_id = comp.augments_recomm[0] if comp.augments_recomm else ""
-                if not sig_id or sig_id not in aug_by_id:
+                sig_aa = aug_by_id.get(sig_id)
+                if not sig_aa:
                     continue
-                score += 65.0
-                reasons.append(f"🔥专属海克斯:{aug_by_id[sig_id]}")
+                score += 68.0
+                reasons.append(f"🔥专属海克斯:{sig_aa.augment.name}")
+                sig_unlocked = True
             elif is_trait_excl:
                 sig_hits = [aug_by_id[x] for x in comp.augments_recomm[:3] if x in aug_by_id]
                 if not sig_hits:
                     continue
-                score += 55.0
-                reasons.append(f"✨羁绊专属:{'/'.join(dict.fromkeys(sig_hits))}")
-            elif hit_augs:
-                score += 28.0 * len(hit_augs)
-                reasons.append(f"优先符文:{'/'.join(dict.fromkeys(hit_augs))}")
+                score += 58.0
+                reasons.append(f"✨羁绊专属:{'/'.join(dict.fromkeys(h.augment.name for h in sig_hits))}")
+                sig_unlocked = True
             else:
-                rep_augs = [aug_by_id[x] for x in comp.augments_replace if x in aug_by_id]
-                if rep_augs:
-                    score += 14.0 * len(rep_augs)
-                    reasons.append(f"适配符文:{'/'.join(dict.fromkeys(rep_augs))}")
+                counted_aug_names: Set[str] = set()
+                # 1a. Granted-artifact live top-holder match (e.g. 金鳞精萃 -> 凯尔投机者 + 约里克大亨!)
+                if granted_art_holders:
+                    art_matches: List[Tuple[str, str, str, float, int]] = []
+                    seen_art_pair: Set[str] = set()
+                    seen_unit_pair: Set[str] = set()
+                    for m in comp.members:
+                        if m.champion_api not in granted_art_holders:
+                            continue
+                        ch = self.ds.champions[m.champion_api]
+                        for art_nm, aug_nm, w, max_slots in granted_art_holders[m.champion_api]:
+                            if art_nm in seen_art_pair or ch.display_name in seen_unit_pair:
+                                continue
+                            if m.champion_api in carry_apis or ch.cost >= 4 or m.is_three_star:
+                                seen_art_pair.add(art_nm)
+                                seen_unit_pair.add(ch.display_name)
+                                art_matches.append((ch.display_name, art_nm, aug_nm, w, max_slots))
+                    if art_matches:
+                        w_max = max(x[3] for x in art_matches)
+                        eff_slots = min(max(x[4] for x in art_matches), len(art_matches))
+                        score += (20.0 + eff_slots * 12.0) * w_max
+                        _art_short = {"投机者之刃": "投机者", "大亨之铠": "大亨铠", "金币收集者": "收集者", "御金师之杖": "御金杖"}
+                        pair_txt = "+".join(f"{u}({_art_short.get(art, art[:3])})" for u, art, _, _, _ in art_matches[:eff_slots])
+                        reasons.append(f"💰神器天配:{pair_txt}")
+                        for _, _, aug_nm, _, _ in art_matches:
+                            counted_aug_names.add(aug_nm.rstrip("+").strip())
+
+                # 1b. Trait-specific / Emblem augment match
+                for tn, (aug_nm, w) in aug_trait_signals.items():
+                    if comp_trait_by_name.get(tn, 0) >= 3:
+                        score += 24.0 * w
+                        reasons.append(f"✨羁绊符文:{aug_nm}")
+                        counted_aug_names.add(aug_nm.rstrip("+").strip())
+                        if is_emblem_gated and ((tn == "五杀乐队" and "[需五杀转]" in cname) or (tn == "K/DA" and "[KDA转上限]" in cname)):
+                            sig_unlocked = True
+                        break
+
+                # 1c. Exact recommended-augment bonus (never double-count augments already scored by 1a/1b!)
+                if matched_recomm_augs:
+                    good_hits = [
+                        aa for aa in matched_recomm_augs
+                        if _aug_quality_weight(aa) >= 0.50 and aa.augment.name.rstrip("+").strip() not in counted_aug_names
+                    ]
+                    if good_hits:
+                        score += sum(12.0 * _aug_quality_weight(aa) for aa in good_hits[:2])
+                        reasons.append("优先符文:" + "/".join(dict.fromkeys(aa.augment.name for aa in good_hits[:2])))
+
+                # 1d. Semantic archetype fit (Reroll / Fast-8-9 Econ / AD / AP / Artifact Forge)
+                if best_reroll_sig[0] >= 0.70 and is_reroll:
+                    score += 13.0 * best_reroll_sig[0]
+                    if not any("符文" in r for r in reasons):
+                        reasons.append(f"🎲赌阵契合:{best_reroll_sig[1]}")
+                if best_econ_sig[0] >= 0.70 and is_fast89:
+                    score += 12.0 * best_econ_sig[0]
+                    if not any("符文" in r or "神器天配" in r for r in reasons):
+                        reasons.append(f"💰运营契合:{best_econ_sig[1]}")
+                if best_ap_sig[0] >= 0.70 and is_ap_comp:
+                    score += 9.0 * best_ap_sig[0]
+                    if not any("符文" in r or "契合" in r for r in reasons):
+                        reasons.append(f"法系契合:{best_ap_sig[1]}")
+                elif best_ad_sig[0] >= 0.70 and is_ad_comp:
+                    score += 9.0 * best_ad_sig[0]
+                    if not any("符文" in r or "契合" in r for r in reasons):
+                        reasons.append(f"物理契合:{best_ad_sig[1]}")
+                if best_art_forge_sig[0] >= 0.70 and is_artifact_gated:
+                    score += 16.0
+                    reasons.append(f"⚒️锻炉可冲:{best_art_forge_sig[1]}")
+                    sig_unlocked = True
 
             # 2. Trait synergy match (reward BOTH breadth of distinct active traits AND depth!)
             if trait_ids:
@@ -653,19 +861,18 @@ class S19RatingEngine:
                     matched_t = []
                     distinct_active = sum(1 for _, c in comp_trait_counts.items() if c >= 2)
                     enc_mult = 1.35 if detected_encounter == "三纹章魔像" else 1.0
-                    score += distinct_active * 14.0 * enc_mult
+                    score += distinct_active * 12.0 * enc_mult
                     for tid, cnt in comp_trait_counts.most_common(4):
-                        score += min(cnt, 5) * 4.5 * enc_mult
+                        score += min(cnt, 5) * 4.0 * enc_mult
                         matched_t.append(f"{trait_names[tid]}({cnt})")
                     reasons.append("羁绊:" + "+".join(matched_t[:3]))
 
             # 2b. Opening Encounter special strategy boost (e.g. 三纹章魔像 -> Jazz95 Smeech + vertical emblem spikes!)
             if detected_encounter == "三纹章魔像":
-                comp_apis = {m.champion_api for m in comp.members}
-                if "DA_Smeech19" in comp_apis and comp.tier in ("SS", "S", "A") and "[慎玩陷阱]" not in (comp.name or ""):
+                if "DA_Smeech19" in comp_apis and comp.tier in ("SS", "S", "A") and "[慎玩陷阱]" not in cname:
                     score += 22.0
                     reasons.append("🎲三纹章极易9羁绊解史密奇")
-                elif any(k in (comp.name or "") for k in ("五杀乐队", "15星K/DA", "离子火花·金克丝&格温", "护卫·贾克斯", "5非主流")):
+                elif any(k in cname for k in ("五杀乐队", "7五杀", "15星K/DA", "离子火花·金克丝&格温", "6护卫·贾克斯", "5非主流")):
                     score += 12.0
                     reasons.append("🎲三纹章高羁绊质变")
 
@@ -675,7 +882,7 @@ class S19RatingEngine:
                 for m in comp.members:
                     if m.champion_api in champ_apis:
                         ch = self.ds.champions.get(m.champion_api)
-                        w = 12.0 if (m.is_carry or m.is_three_star) else 5.5
+                        w = 10.0 if (m.is_carry or m.is_three_star) else 4.5
                         if ch and ch.cost >= 4:
                             w += 5.0
                         score += w
@@ -683,23 +890,28 @@ class S19RatingEngine:
                 if hit_c:
                     reasons.append("来牌:" + "/".join(hit_c[:3]))
 
-            # 4. Special item (Artifact / Radiant) holder match
+            # 4. Special item (Artifact / Radiant) holder match from Anvil / screen
             if item_holder_apis:
                 hit_it = []
                 for m in comp.members:
                     if m.champion_api in item_holder_apis and (m.is_carry or m.items):
-                        score += 15.0
+                        score += 18.0
                         hit_it.append(f"{self.ds.champions[m.champion_api].display_name}配{item_holder_apis[m.champion_api][0]}")
                 if hit_it:
                     reasons.append("装备:" + hit_it[0])
+                    if is_artifact_gated and any(k in detected_item_names for k in ("飞升护符", "探索者的护臂", "光明版大天使之杖")):
+                        sig_unlocked = True
 
             if reasons:
                 if comp.source == "表格导入":
                     score += 3.0
-                if getattr(comp, "is_niche_override", False) and not hit_augs:
-                    score -= 18.0
-                if "[慎玩陷阱]" in (comp.name or "") or "[版本陷阱]" in (comp.name or ""):
+                # Keep niche / gated / trap comps strictly below Hot meta kings unless truly unlocked!
+                if bucket == "niche" and not sig_unlocked:
                     score -= 22.0
+                if (is_emblem_gated or is_artifact_gated) and not sig_unlocked:
+                    score -= 14.0
+                if "[慎玩陷阱]" in cname or "[版本陷阱]" in cname:
+                    score -= 36.0
                 recs.append(CompRecommendation(comp=comp, score=score, reasons=reasons))
 
         recs.sort(key=lambda r: r.score, reverse=True)
