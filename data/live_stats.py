@@ -1293,6 +1293,7 @@ def merge_and_deduplicate_comps(
     canonical_plus = canonical + daily_injected
     canonical_plus.sort(
         key=lambda c: (
+            0 if classify_comp_bucket(c) == "hot" else 1,
             tier_ord.get(c.tier, 4),
             -float(c.sort_score or 0.0),
             c.avg_rank if c.avg_rank is not None else 4.35,
