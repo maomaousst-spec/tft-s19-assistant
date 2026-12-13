@@ -623,6 +623,7 @@ class S19RatingEngine:
         all_trait_names = {tr.name for tr in self.ds.traits.values() if tr.name and len(tr.name) >= 2}
         shimmer_art_pool = ("投机者之刃", "大亨之铠", "金币收集者", "御金师之杖")
         granted_art_holders: Dict[str, List[Tuple[str, str, float, int]]] = {}  # champ_api -> [(art_name, aug_name, weight, max_slots)]
+        granted_craft_items: Dict[str, Tuple[str, float]] = {}  # craft_item_name -> (aug_name, weight), e.g. 圣盾使的誓约 <- 承诺之护
         aug_trait_signals: Dict[str, Tuple[str, float]] = {}  # trait_name -> (aug_name, weight)
         best_reroll_sig: Tuple[float, str] = (0.0, "")
         best_econ_sig: Tuple[float, str] = (0.0, "")
@@ -641,8 +642,9 @@ class S19RatingEngine:
             desc = aa.augment.description or ""
             full_txt = f"{anm} {desc}"
 
-            # 1) Artifact-granting augments (e.g. 金鳞精萃 -> 投机者之刃 + 大亨之铠; 闪若金鳞 -> 生成金币神器!)
+            # 1) Artifact & Craftable-Item Upgrade augments (e.g. 金鳞精萃 -> 投机者+大亨; 承诺之护 -> 圣盾使的誓约; 炽天使之拥 -> 大天使之杖!)
             granted_arts: List[str] = []
+            is_tank_item_aug = False
             max_art_slots = 1
             if any(k in anm for k in ("闪若金鳞", "金鳞精萃")) or "生成金币的神器" in desc:
                 if "投机者之刃" in desc or "大亨之铠" in desc:
@@ -655,8 +657,15 @@ class S19RatingEngine:
                     max_art_slots = 1
             else:
                 for b_nm in re.findall(r"【([^】]+)】", desc):
-                    if self.live_stats and b_nm in self.live_stats.items_by_name and self.live_stats.items_by_name[b_nm].category == "artifact":
+                    if not self.live_stats or b_nm not in self.live_stats.items_by_name:
+                        continue
+                    cat = self.live_stats.items_by_name[b_nm].category
+                    if cat == "artifact":
                         granted_arts.append(b_nm)
+                    elif cat == "combined" and any(k in desc for k in ("为其携带者", "额外提供", "额外获得")):
+                        granted_craft_items[b_nm] = (anm, w)
+                        if b_nm in ("圣盾使的誓约", "坚定之心", "石像鬼石板甲", "狂徒铠甲", "日炎斗篷", "振奋盔甲"):
+                            is_tank_item_aug = True
             if granted_arts and self.live_stats and w >= 0.50:
                 for art_nm in dict.fromkeys(granted_arts):
                     ist = self.live_stats.items_by_name.get(art_nm)
@@ -687,7 +696,7 @@ class S19RatingEngine:
                     best_econ_sig = (w, anm)
                 if any(k in full_txt for k in ad_kws) and w > best_ad_sig[0]:
                     best_ad_sig = (w, anm)
-                if any(k in full_txt for k in ap_kws) and w > best_ap_sig[0]:
+                if not is_tank_item_aug and any(k in full_txt for k in ap_kws) and w > best_ap_sig[0]:
                     best_ap_sig = (w, anm)
                 if any(k in full_txt for k in ("神器锻造器", "便携锻炉", "活体锻炉", "随机神器")) and w > best_art_forge_sig[0]:
                     best_art_forge_sig = (w, anm)
@@ -772,14 +781,49 @@ class S19RatingEngine:
                 reasons.append(f"🔥专属海克斯:{sig_aa.augment.name}")
                 sig_unlocked = True
             elif is_trait_excl:
-                sig_hits = [aug_by_id[x] for x in comp.augments_recomm[:3] if x in aug_by_id]
+                # Require actual signature augment (slot 0, or Spark prismatic/night-sky exclusives) — never trigger on generic slot 2!
+                sig_pool = [
+                    x for idx_s, x in enumerate(comp.augments_recomm[:3])
+                    if idx_s == 0 or (x in self.ds.augments and any(k in self.ds.augments[x].name for k in ("夜空", "棱彩巡演", "棱彩巡回")))
+                ]
+                sig_hits = [aug_by_id[x] for x in sig_pool if x in aug_by_id]
                 if not sig_hits:
                     continue
-                score += 58.0
-                reasons.append(f"✨羁绊专属:{'/'.join(dict.fromkeys(h.augment.name for h in sig_hits))}")
+                score += 62.0
+                reasons.append(f"✨专属强化:{'/'.join(dict.fromkeys(h.augment.name for h in sig_hits))}")
                 sig_unlocked = True
             else:
                 counted_aug_names: Set[str] = set()
+                # 1a-0. Craftable-Item Upgrade Augment match (e.g. 承诺之护 -> 阿利斯塔/俄洛伊 圣盾使的誓约; 炽天使之拥 -> 狗头/璐璐 大天使!)
+                if granted_craft_items:
+                    for craft_nm, (aug_nm, w) in granted_craft_items.items():
+                        if w < 0.50:
+                            continue
+                        best_u = ""
+                        best_sc = 0.0
+                        for m in comp.members:
+                            ch = self.ds.champions.get(m.champion_api)
+                            if not ch:
+                                continue
+                            in_bis = any(e in self.ds.equips and self.ds.equips[e].name == craft_nm for e in m.items[:3])
+                            u_pr = 0.0
+                            if self.live_stats:
+                                ust = self.live_stats.unit_items.get(ch.display_name, {}).get(craft_nm)
+                                if ust:
+                                    u_pr = ust.play_rate
+                            if in_bis or u_pr >= 0.45:
+                                sc_u = (28.0 if in_bis else 18.0) + min(14.0, u_pr * 18.0)
+                                if sc_u > best_sc:
+                                    best_sc = sc_u
+                                    best_u = ch.display_name
+                        if best_u:
+                            score += best_sc * w
+                            short_it = "冰甲" if craft_nm == "圣盾使的誓约" else craft_nm[:3]
+                            reasons.append(f"🛡️{short_it}天配:{best_u}({aug_nm})")
+                            counted_aug_names.add(aug_nm.rstrip("+").strip())
+                            if is_artifact_gated and craft_nm == "大天使之杖":
+                                sig_unlocked = True
+                            break
                 # 1a. Granted-artifact live top-holder match (e.g. 金鳞精萃 -> 凯尔投机者 + 约里克大亨!)
                 if granted_art_holders:
                     art_matches: List[Tuple[str, str, str, float, int]] = []
