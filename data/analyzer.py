@@ -594,6 +594,7 @@ class S19RatingEngine:
 
         for comp in self.all_comps:
             is_hero_aug = "强化专属" in (comp.name or "")
+            is_trait_excl = "[需专属]" in (comp.name or "")
             score = tier_bonus.get(comp.tier, 0.0)
             reasons: List[str] = []
 
@@ -617,13 +618,19 @@ class S19RatingEngine:
             hit_augs = [
                 aug_by_id[x] for x in comp.augments_recomm if x in aug_by_id
             ]
-            # Hero-augment comps (强化专属) are UNPLAYABLE unless their signature hero augment is actually offered!
+            # Hero-augment & Trait-exclusive comps are UNPLAYABLE unless their signature augment is actually offered!
             if is_hero_aug:
                 sig_id = comp.augments_recomm[0] if comp.augments_recomm else ""
                 if not sig_id or sig_id not in aug_by_id:
                     continue
                 score += 65.0
                 reasons.append(f"🔥专属海克斯:{aug_by_id[sig_id]}")
+            elif is_trait_excl:
+                sig_hits = [aug_by_id[x] for x in comp.augments_recomm[:3] if x in aug_by_id]
+                if not sig_hits:
+                    continue
+                score += 55.0
+                reasons.append(f"✨羁绊专属:{'/'.join(dict.fromkeys(sig_hits))}")
             elif hit_augs:
                 score += 28.0 * len(hit_augs)
                 reasons.append(f"优先符文:{'/'.join(dict.fromkeys(hit_augs))}")
