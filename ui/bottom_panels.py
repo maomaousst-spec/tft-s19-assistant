@@ -203,8 +203,10 @@ def _solve_smeech_9trait_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[
     ]
     fillers.sort(key=lambda a: (ds.champions[a].cost, -len(champ_nu[a]), a))
 
-    # FAST-PATH 1 (<1ms!): Keep ALL 8 units of the final comp without Smeech + add JUST 1 cheap unit!
-    # Works directly for 古典乐·烬 (+赛娜/音乐制作人), 爵士天使 (+凯隐/心之钢), 战神狗头 (+赛娜), 离子金克丝悠米 (+凯隐)!
+    # FAST-PATH 1 (<1ms!): Keep ALL 8 units of the final comp without Smeech + add JUST 1 unit!
+    # At Lv9, 3-cost (25%) & 4-cost (35%) shop odds are MUCH higher than 1-cost (10%), so prefer 3c > 4c > 2c > 1c
+    # (e.g. 奎桑提 3c for Heartsteel, 赛娜 3c for Music Producer — never force rolling 1c 凯隐 at Lv9!)
+    lv9_cost_rank = {3: 4, 4: 3, 2: 2, 1: 1}
     if len(comp_keepable) >= 8:
         base8 = comp_keepable[:8]
         best_1: Optional[Tuple[Tuple[int, ...], List[str], List[str]]] = None
@@ -212,7 +214,8 @@ def _solve_smeech_9trait_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[
             cand = base8 + [f]
             trs = _active_trs(cand)
             if len(trs) >= 9:
-                key1 = (-ds.champions[f].cost, len(trs), -len(champ_nu[f]))
+                ch_f = ds.champions[f]
+                key1 = (lv9_cost_rank.get(ch_f.cost, 0), len(trs), -len(champ_nu[f]))
                 if best_1 is None or key1 > best_1[0]:
                     best_1 = (key1, cand, trs)
         if best_1 is not None:
@@ -377,17 +380,42 @@ def _build_unlock95_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[CompM
         ]
         swap_n = len(added_names)
         if swap_n == 1:
-            add_u = added_names[0]
-            if is_en():
-                hint = (
-                    f"🔓 Unlock Smeech (Lv9): keep ALL {kept_n} comp units (drop Smeech) + add ONLY [{add_u}] → "
-                    f"{len(trs)} non-unique traits ({'/'.join(trs[:6])}…)! Swap back to Smeech once unlocked."
-                )
+            add_api = next(m.champion_api for m in members if m.champion_api not in comp_set and m.champion_api in ds.champions)
+            add_u = ds.champions[add_api].display_name
+            base_apis = [m.champion_api for m in members if m.champion_api in comp_set]
+            base_trs = set(_active_non_unique_traits(base_apis, ds))
+            new_trs = [tr_nm for tr_nm in trs if tr_nm not in base_trs]
+            if len(base_trs) >= 9:
+                if is_en():
+                    hint = f"🔓 Unlock Smeech (Lv9): your 8 comp units ALREADY have {len(base_trs)} traits — add ANY 9th unit (e.g. {add_u}) to unlock!"
+                else:
+                    hint = f"🔓 解锁史密奇(9级)：最终阵去掉史密奇后 8 人已自带 {len(base_trs)} 羁绊，9 级任意多上 1 张弈子（如【{add_u}】）即可直接解锁！"
             else:
-                hint = (
-                    f"🔓 解锁史密奇(9级)：最终阵去掉史密奇 + 仅补 1 张【{add_u}】即开 {len(trs)} 个非单人羁绊"
-                    f"（{'/'.join(trs[:6])}…）！解完直接换回史密奇！"
-                )
+                flex_suffix = ""
+                if len(new_trs) == 1:
+                    need_tr_nm = new_trs[0]
+                    need_tid = next((tid for tid, tr in ds.traits.items() if tr.label() == need_tr_nm or tr.name == need_tr_nm), "")
+                    if need_tid:
+                        alts = [
+                            ch.display_name
+                            for ch in sorted(ds.champions.values(), key=lambda c: ({3: 0, 4: 1, 2: 2, 5: 3, 1: 4}.get(c.cost, 5), c.display_name))
+                            if need_tid in ch.all_trait_ids and ch.api_name != add_api and ch.api_name not in comp_set and ch.api_name != "DA_Smeech19" and not ch.is_unlockable
+                        ][:3]
+                        if alts:
+                            flex_suffix = (
+                                f" (or any {need_tr_nm}: {'/'.join(alts)})"
+                                if is_en() else
+                                f"（或任意{need_tr_nm}：{'/'.join(alts)}）"
+                            )
+                if is_en():
+                    hint = (
+                        f"🔓 Unlock Smeech (Lv9): drop Smeech + add ONLY [{add_u}]{flex_suffix} → "
+                        f"{len(trs)} non-unique traits! Swap back to Smeech once unlocked."
+                    )
+                else:
+                    hint = (
+                        f"🔓 解锁史密奇(9级)：最终阵去掉史密奇 + 仅补 1 张【{add_u}】{flex_suffix}即开 {len(trs)} 羁绊！解完直接换回史密奇！"
+                    )
         else:
             add_s = "/".join(added_names[:4])
             if is_en():
