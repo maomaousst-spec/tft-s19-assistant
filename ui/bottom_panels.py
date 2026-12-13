@@ -65,11 +65,21 @@ _SPECIAL_EXCLUDE_NAMES: Set[str] = {
 }
 
 
+def _is_non_unique_trait(tr) -> bool:
+    """True S19 non-unique trait check: excludes single-unit UniqueTraits (levels=[1]),
+    while INCLUDING multi-tier traits whose first breakpoint is 1 (R&B [1,2] & 心之钢 [1,3,5,7])!"""
+    if not tr or not tr.levels:
+        return False
+    if "UniqueTrait" in (tr.api_name or ""):
+        return False
+    return len(tr.levels) >= 2 or min(tr.levels.keys()) >= 2
+
+
 def _non_unique_tids(ch: Champion, ds: SeasonDataset) -> List[str]:
     out: List[str] = []
     for tid in ch.all_trait_ids:
         tr = ds.traits.get(tid)
-        if tr and tr.levels and min(tr.levels.keys()) >= 2:
+        if _is_non_unique_trait(tr):
             out.append(tid)
     return out
 
@@ -84,7 +94,7 @@ def _active_non_unique_traits(apis: List[str], ds: SeasonDataset) -> List[str]:
     out: List[str] = []
     for tid, c in cnt.items():
         tr = ds.traits.get(tid)
-        if tr and tr.levels and c >= min(tr.levels.keys()):
+        if _is_non_unique_trait(tr) and c >= min(tr.levels.keys()):
             out.append(tr.label())
     return out
 
@@ -158,7 +168,7 @@ def _solve_smeech_9trait_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[
     tid_min = {
         tid: min(tr.levels.keys())
         for tid, tr in ds.traits.items()
-        if tr.levels and min(tr.levels.keys()) >= 2
+        if _is_non_unique_trait(tr)
     }
     champ_nu = {
         api: [tid for tid in ch.all_trait_ids if tid in tid_min]
@@ -180,7 +190,8 @@ def _solve_smeech_9trait_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[
         filler_cost = sum(ds.champions[a].cost for a in board if a not in comp_set)
         return (1 if n_act >= 9 else 0, min(n_act, 9), kept, carries, -filler_cost, n_act)
 
-    # Cheap non-unlockable filler pool (<= 4 cost, strictly preferring <= 3 cost 3-trait bridges; ZERO random 5-costs!)
+    # Cheap non-unlockable filler pool (<= 4 cost, ZERO random 5-costs, ZERO foreign unlockables!)
+    # Note: 1-trait multi-tier units (like 1c Heartsteel 凯隐/瑟提) are included since R&B & 心之钢 activate at 1!
     fillers = [
         c.api_name
         for c in ds.champions.values()
@@ -188,11 +199,34 @@ def _solve_smeech_9trait_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[
         and c.api_name != "DA_Smeech19"
         and c.cost <= 4
         and not c.is_unlockable
-        and len(champ_nu.get(c.api_name, ())) >= 2
+        and len(champ_nu.get(c.api_name, ())) >= 1
     ]
-    fillers.sort(key=lambda a: (-len(champ_nu[a]), ds.champions[a].cost, a))
-    cheap_fillers = [a for a in fillers if ds.champions[a].cost <= 3][:24]
-    pool = list(comp_keepable) + fillers[:34]
+    fillers.sort(key=lambda a: (ds.champions[a].cost, -len(champ_nu[a]), a))
+
+    # FAST-PATH 1 (<1ms!): Keep ALL 8 units of the final comp without Smeech + add JUST 1 cheap unit!
+    # Works directly for 古典乐·烬 (+赛娜/音乐制作人), 爵士天使 (+凯隐/心之钢), 战神狗头 (+赛娜), 离子金克丝悠米 (+凯隐)!
+    if len(comp_keepable) >= 8:
+        base8 = comp_keepable[:8]
+        best_1: Optional[Tuple[Tuple[int, ...], List[str], List[str]]] = None
+        for f in fillers:
+            cand = base8 + [f]
+            trs = _active_trs(cand)
+            if len(trs) >= 9:
+                key1 = (-ds.champions[f].cost, len(trs), -len(champ_nu[f]))
+                if best_1 is None or key1 > best_1[0]:
+                    best_1 = (key1, cand, trs)
+        if best_1 is not None:
+            _SMEECH_SOLVER_CACHE[cache_key] = (list(best_1[1]), list(best_1[2]))
+            return _auto_place_members(best_1[1], ds, existing_map), list(best_1[2])
+
+    # Sort fillers for beam search: 3-trait cheap units & 1-unit non-unique traits (R&B/心之钢) first!
+    def _filler_beam_prio(a: str) -> Tuple[int, int, int, str]:
+        has_min1 = 1 if any(tid_min[t] == 1 for t in champ_nu[a]) else 0
+        return (-has_min1, -len(champ_nu[a]), ds.champions[a].cost, a)
+
+    fillers.sort(key=_filler_beam_prio)
+    cheap_fillers = [a for a in fillers if ds.champions[a].cost <= 3][:26]
+    pool = list(comp_keepable) + fillers[:36]
 
     def _beam_complete(seed: List[str], cand_pool: List[str], width: int = 12) -> List[List[str]]:
         beam = [list(seed)]
@@ -336,17 +370,36 @@ def _build_unlock95_board(ds: SeasonDataset, comp: TeamComp) -> Tuple[List[CompM
         members, trs = _solve_smeech_9trait_board(ds, comp)
         comp_set = set(apis)
         kept_n = sum(1 for m in members if m.champion_api in comp_set)
-        swap_n = max(0, len(members) - kept_n)
-        if is_en():
-            hint = (
-                f"🔓 Unlock Smeech (Lv9): keeps {kept_n} comp units + {swap_n} cheap fillers → {len(trs)} active traits "
-                f"({'/'.join(trs[:5])}…). Tip: 3-Emblem Golem counts toward 9 traits!"
-            )
+        added_names = [
+            ds.champions[m.champion_api].display_name
+            for m in members
+            if m.champion_api not in comp_set and m.champion_api in ds.champions
+        ]
+        swap_n = len(added_names)
+        if swap_n == 1:
+            add_u = added_names[0]
+            if is_en():
+                hint = (
+                    f"🔓 Unlock Smeech (Lv9): keep ALL {kept_n} comp units (drop Smeech) + add ONLY [{add_u}] → "
+                    f"{len(trs)} non-unique traits ({'/'.join(trs[:6])}…)! Swap back to Smeech once unlocked."
+                )
+            else:
+                hint = (
+                    f"🔓 解锁史密奇(9级)：最终阵去掉史密奇 + 仅补 1 张【{add_u}】即开 {len(trs)} 个非单人羁绊"
+                    f"（{'/'.join(trs[:6])}…）！解完直接换回史密奇！"
+                )
         else:
-            hint = (
-                f"🔓 解锁史密奇(9级)：保留本阵 {kept_n} 人 + 仅补 {swap_n} 张低费打工卡即开 {len(trs)} 个非单人羁绊"
-                f"（{'/'.join(trs[:5])}…）｜有「三纹章魔像」时可少换 2~3 张直接白嫖解锁！"
-            )
+            add_s = "/".join(added_names[:4])
+            if is_en():
+                hint = (
+                    f"🔓 Unlock Smeech (Lv9): keeps {kept_n} comp units + {swap_n} cheap fillers ({add_s}) → "
+                    f"{len(trs)} non-unique traits ({'/'.join(trs[:5])}…)."
+                )
+            else:
+                hint = (
+                    f"🔓 解锁史密奇(9级)：保留本阵 {kept_n} 人 + 仅补 {swap_n} 张低费卡（{add_s}）即开 {len(trs)} 个非单人羁绊"
+                    f"（{'/'.join(trs[:5])}…）｜有三纹章魔像可直接少换 2~3 张！"
+                )
         return members, hint
     return [], ""
 
