@@ -134,6 +134,7 @@ class TierBoardDialog(QWidget):
         self._comp_mode = "main"  # "main" | "sleeper" | "all"
         self._aug_tier_filter = "全部"
         self._aug_rarity_filter = 0  # 0=all, 1=silver, 2=gold, 3=prismatic
+        self._aug_stage_filter = "全部"  # "全部" | "2-1" | "3-2" | "4-2"
 
         self.main_comps, self.hero_comps = deduplicate_comps_for_board(self.all_comps, self.ds)
         self.live_spotlights = build_live_sleeper_spotlights(self.ds, self.live_stats, self.all_comps)
@@ -187,9 +188,9 @@ class TierBoardDialog(QWidget):
 
         upd_tag = self.live_stats.pc_updated_at or self.live_stats.updated_at or ""
         meta_lbl = QLabel(
-            f"Live High-Elo Meta ({upd_tag}) · {len(self.main_comps)} Unique Comps"
+            f"100% PC TFT Meta ({upd_tag}) · {len(self.main_comps)} Unique Comps"
             if is_en()
-            else f"实时滚动大数据{(' · 更新于 ' + upd_tag) if upd_tag else ''} · {len(self.main_comps)} 套主流 + {len(self.live_spotlights)} 条实时黑马"
+            else f"纯PC端游数据{(' · 更新于 ' + upd_tag) if upd_tag else ''} · {len(self.main_comps)} 套主流 + {len(self.live_spotlights)} 条速报"
         )
         meta_lbl.setStyleSheet("color: #8CA6BE; font-size: 11px; border: none; background: transparent;")
         hdr.addWidget(meta_lbl)
@@ -318,7 +319,7 @@ class TierBoardDialog(QWidget):
         abar.addWidget(self.aug_search, 1)
 
         self._aug_tier_btns: Dict[str, QPushButton] = {}
-        for tkey in ("全部", "SS", "S", "A", "B", "C", "D"):
+        for tkey in ("全部", "S", "A", "B", "C", "D"):
             b = QPushButton("All" if (is_en() and tkey == "全部") else tkey)
             b.setFixedHeight(28)
             b.setProperty("active", "true" if tkey == "全部" else "false")
@@ -330,6 +331,20 @@ class TierBoardDialog(QWidget):
             b.clicked.connect(lambda _=False, tk=tkey: self._set_aug_tier(tk))
             abar.addWidget(b)
             self._aug_tier_btns[tkey] = b
+
+        self._aug_stage_btns: Dict[str, QPushButton] = {}
+        for skey, slbl in (("全部", "全阶段"), ("2-1", "2-1"), ("3-2", "3-2"), ("4-2", "4-2")):
+            b = QPushButton("All" if (is_en() and skey == "全部") else slbl)
+            b.setFixedHeight(28)
+            b.setProperty("active", "true" if skey == "全部" else "false")
+            b.setStyleSheet(
+                "QPushButton { background: rgba(22,34,46,225); border: 1px solid #455B6E; border-radius: 4px; "
+                "color: #BFE6D4; font-size: 11px; font-weight: 700; padding: 0 8px; }"
+                "QPushButton[active='true'] { background: rgba(28,74,56,235); border-color: #52E09B; color: #ECFFF5; }"
+            )
+            b.clicked.connect(lambda _=False, sv=skey: self._set_aug_stage(sv))
+            abar.addWidget(b)
+            self._aug_stage_btns[skey] = b
 
         self._aug_rar_btns: Dict[int, QPushButton] = {}
         for rk, rl in ((0, "全阶"), (1, "白银"), (2, "黄金"), (3, "棱彩")):
@@ -392,6 +407,14 @@ class TierBoardDialog(QWidget):
         self._aug_rarity_filter = rk
         for k, b in self._aug_rar_btns.items():
             b.setProperty("active", "true" if k == rk else "false")
+            b.style().unpolish(b)
+            b.style().polish(b)
+        self._rebuild_aug_board()
+
+    def _set_aug_stage(self, sv: str) -> None:
+        self._aug_stage_filter = sv
+        for k, b in self._aug_stage_btns.items():
+            b.setProperty("active", "true" if k == sv else "false")
             b.style().unpolish(b)
             b.style().polish(b)
         self._rebuild_aug_board()
@@ -660,11 +683,15 @@ class TierBoardDialog(QWidget):
 
         # Deduplicate augments by normalized name (stripping trailing "+" duplicates)
         seen_base: Set[str] = set()
-        rows: List[Tuple[int, float, Augment, Optional[object]]] = []
+        rows: List[Tuple[int, int, str, Augment, object]] = []
         tier_ord = {"SS": 0, "S": 1, "A": 2, "B": 3, "C": 4, "D": 5}
+        stg_filter = self._aug_stage_filter
 
-        # Prefer clean base names (without trailing '+') when deduplicating augment variants
-        sorted_augs = sorted(self.ds.augments.values(), key=lambda x: (1 if x.name.endswith("+") else 0, len(x.name)))
+        # Prefer base (non-Plus/Minus) variants first when deduplicating same-name PC augments
+        sorted_augs = sorted(
+            self.ds.augments.values(),
+            key=lambda x: (1 if (x.name.endswith("+") or "Plus" in (x.api_name or "") or "Minus" in (x.api_name or "")) else 0, len(x.api_name or ""), len(x.name)),
+        )
         for a in sorted_augs:
             base = a.name.rstrip("+").strip()
             if base in seen_base:
@@ -672,22 +699,44 @@ class TierBoardDialog(QWidget):
             if self._aug_rarity_filter and a.tier != self._aug_rarity_filter:
                 continue
             st = lookup_live_augment_stat(a, self.live_stats)
-            if not st or st.samples < 20:
+            if not st or not st.tier:
                 continue
-            if self._aug_tier_filter != "全部" and st.tier != self._aug_tier_filter:
+            stage_tiers = getattr(st, "stage_tiers", None) or {}
+            if stg_filter != "全部":
+                if stg_filter not in stage_tiers:
+                    continue
+                disp_tier = stage_tiers[stg_filter]
+            else:
+                disp_tier = st.tier
+            if self._aug_tier_filter != "全部" and disp_tier != self._aug_tier_filter:
                 continue
             if kws:
-                hay = f"{a.name} {a.en_name} {a.description} {st.tier}".lower()
+                hay = f"{a.name} {a.en_name} {a.description} {disp_tier} {st.stage_summary}".lower()
                 if not all(kw in hay for kw in kws):
                     continue
             seen_base.add(base)
-            rows.append((tier_ord.get(st.tier, 5), st.avg_placement, a, st))
+            rank_in_t = int(getattr(st, "rank_in_tier", 999))
+            rows.append((tier_ord.get(disp_tier, 5), rank_in_t, disp_tier, a, st))
 
-        rows.sort(key=lambda x: (x[0], x[1]))
+        rows.sort(key=lambda x: (x[0], x[1], x[3].name))
+
+        # Tactical condition warnings surfaced directly on the Augment Tier Board
+        _warn_notes = {
+            "金蛋": "⚠️【4-2强延时0战力】仅 70+ 血稳锁血顺风局敢拿，残血极易未孵化速八！",
+            "冲进舞池": "⚠️【限 6护卫/舞者等前排主C】仅前 2 排吃双攻加成，后排C吃不到（19.2 还将由 3%→2.5%/秒）！",
+            "高塔": "💡【端游过渡前排】白银假人+4秒5%真伤，端游后期快节奏易秒融，非缺前排不建议高优拿。",
+            "Drop": "⚠️【12秒延迟爆发·吃前排】需硬前排拖满 12 秒才吃满回血+真伤，脆皮阵慎拿！",
+            "Drop II": "⚠️【12秒延迟爆发·吃前排】需硬前排拖满 12 秒才吃满回血+真伤，脆皮阵慎拿！",
+            "男爵幻域": "⚠️【8秒持久战·配硬前排】送1件随机坦装，8秒后每秒全队+4%双攻；配6护卫/爵士95/牛头阿萝拉强！",
+            "飞升": "⚠️【12秒持久战】前排能拖过 12 秒才吃满增伤，脆皮爆发阵慎拿！",
+            "武者之心，灭而后生": "⚠️【需连输3场·看血量】仅高血量(60+血)敢吃连败时拿！",
+            "后期专家": "⚠️【延时经济】9级才给27金，前期全程白板，仅稳上9局可拿。",
+            "不侦察，不变阵": "⚠️【锁棋盘】上场不可出售/下场，仅2-1天胡赌阵骨架时强！",
+        }
 
         rarity_labels = {1: ("白银", "#C8D4E0"), 2: ("黄金", "#FFD666"), 3: ("棱彩", "#D89EFF")}
-        for idx_r, (_, _, aug, st) in enumerate(rows[:160], 1):
-            fg, bg = TIER_COLORS.get(st.tier, ("#D0D7DE", "#24303B"))
+        for idx_r, (_, _, disp_tier, aug, st) in enumerate(rows[:200], 1):
+            fg, bg = TIER_COLORS.get(disp_tier, ("#D0D7DE", "#24303B"))
             bd = fg
             card = QFrame()
             card.setStyleSheet(
@@ -703,7 +752,7 @@ class TierBoardDialog(QWidget):
             rk.setStyleSheet("color: #7D94A8; font-size: 11px; font-weight: 800; border: none; background: transparent;")
             h.addWidget(rk)
 
-            tb = QLabel(st.tier)
+            tb = QLabel(disp_tier)
             tb.setFixedSize(32, 22)
             tb.setAlignment(Qt.AlignmentFlag.AlignCenter)
             tb.setStyleSheet(
@@ -726,14 +775,30 @@ class TierBoardDialog(QWidget):
             rl.setStyleSheet(f"color: {r_col}; font-size: 10px; font-weight: 700; border: none; background: transparent;")
             top_l.addWidget(rl)
 
-            stat_l = QLabel(
-                f"前四 {st.top4_rate:.1f}% · 吃鸡 {st.win_rate:.1f}% · 均排 {st.avg_placement:.2f} · {st.samples:,}场"
-                + (f" · {st.stage_summary}" if st.stage_summary else "")
-            )
+            if st.avg_placement is not None and st.samples > 0:
+                stat_txt = (
+                    f"前四 {st.top4_rate:.1f}% · 吃鸡 {st.win_rate:.1f}% · 均排 {st.avg_placement:.2f} · {st.samples:,}场"
+                    + (f" · {st.stage_summary}" if st.stage_summary else "")
+                )
+            else:
+                stg_txt = st.stage_summary or f"综合:{disp_tier}"
+                stat_txt = (
+                    f"PC Tierlist (TFTAcademy): {stg_txt}"
+                    if is_en() else
+                    f"PC端游分阶段：{stg_txt} · TFTAcademy 世界冠军榜"
+                )
+            stat_l = QLabel(stat_txt)
             stat_l.setStyleSheet("color: #82DBFF; font-size: 11.5px; font-weight: 700; border: none; background: transparent;")
             top_l.addWidget(stat_l)
             top_l.addStretch()
             info.addLayout(top_l)
+
+            warn_txt = _warn_notes.get(aug.name) or _warn_notes.get(aug.name.rstrip("+").strip())
+            if warn_txt:
+                wl = QLabel(warn_txt)
+                wl.setWordWrap(True)
+                wl.setStyleSheet("color: #FFAD66; font-size: 11px; font-weight: 700; border: none; background: transparent;")
+                info.addWidget(wl)
 
             desc = QLabel(aug.description.replace("\n", " "))
             desc.setWordWrap(True)

@@ -39,8 +39,10 @@ from ui.widgets import ChampionTileWidget, ChampionTooltipCard, ItemIconWidget
 
 
 def _lookup_live_item(live_stats: Optional[LiveMetaStats], eq: Equip) -> Optional[LiveItemStat]:
-    if not live_stats or not live_stats.items_by_name:
+    if not live_stats or (not live_stats.items_by_api and not live_stats.items_by_name):
         return None
+    if eq.api_name and eq.api_name in live_stats.items_by_api:
+        return live_stats.items_by_api[eq.api_name]
     st = live_stats.items_by_name.get(eq.name)
     if st is not None:
         return st
@@ -686,11 +688,11 @@ class EquipSearchDialog(QDialog):
             mid.addLayout(top_l)
 
             if st and st.samples >= 15 and cat not in ("散件", "其他"):
-                niche_tag = " [小众]" if (cat == "神器" and st.pick_rate < 0.50) else ""
+                niche_tag = " [小众]" if (cat == "神器" and st.samples < 300) else ""
                 st_line = (
-                    f"Top4 {st.top4_rate:.0f}% · Win {st.win_rate:.0f}% · Avg {st.avg_placement:.2f} · Pick {st.pick_rate:.1f}%{niche_tag}"
+                    f"PC Top4 {st.top4_rate:.0f}% · Win {st.win_rate:.0f}% · Avg {st.avg_placement:.2f} · {st.samples:,}{niche_tag}"
                     if is_en() else
-                    f"前四 {st.top4_rate:.0f}% · 吃鸡 {st.win_rate:.0f}% · 均排 {st.avg_placement:.2f} · 出场 {st.pick_rate:.1f}%{niche_tag}"
+                    f"PC大师+ 前四 {st.top4_rate:.0f}% · 吃鸡 {st.win_rate:.0f}% · 均排 {st.avg_placement:.2f} · {st.samples:,}场{niche_tag}"
                 )
                 stl = QLabel(st_line)
                 stl.setWordWrap(True)

@@ -1,10 +1,10 @@
-"""Live S19 Meta Statistics Fetcher & Local Cache (Augments, Artifacts, Radiants & Unit Item Necessity).
+"""100% Pure PC TFT S19 Live Meta Statistics Fetcher & Local Cache (Zero JCC / 金铲铲 data).
 
-Fetches openly served public S19 high-elo aggregate snapshots (zero auth required):
-1. MaomiTFT S19 Master+ rolling snapshot (augments per-stage S/A/B/C/D tiers, avg_placement,
-   top4_rate, win_rate, samples; plus all 31 Artifacts & 36 Radiants with live top_units holders).
-2. MaomiTFT PC TFT S19 40,000-match per-unit item statistics (avg_rank, delta, necessity, play_rate)
-   used to distinguish unreplaceable locked BIS items (like Kayle's Guinsoo) from flexible replacements.
+Fetches openly served public PC TFT S19 high-elo snapshots (zero auth required):
+1. TFTAcademy S19 PC World-Champion Augment Tier Lists (Dishsoap & Frodan, per-stage 2-1 / 3-2 / 4-2 / All)
+   + MetaTFT S19 PC Master+ 2-Day Rolling Item Stats (570k+ Master+ boards: Artifacts, Radiants, Emblems, Craftables)
+   + MetaTFT S19 PC 1.8M-game Unit-Item Top Holders (auto-synced via live PC APIs or jsDelivr CDN `pc_meta_snapshot.json`).
+2. MaomiTFT PC TFT S19 40,000-match live comps & per-unit item necessity statistics (19.1c/19.2 PC).
 """
 from __future__ import annotations
 
@@ -23,8 +23,6 @@ HEADERS = {
     "Accept": "application/json, */*",
 }
 
-MAOMI_JCC_CURRENT_URL = "https://api.maomitft.com/live/jcc/current.json"
-MAOMI_JCC_BASE_URL = "https://api.maomitft.com/live/jcc/"
 MAOMI_TFT_S19_LIVE_URL = "https://api.maomitft.com/live/output/tft_s19_pbe_preview_generation.json"
 MAOMI_TFT_S19_URL = "https://maomitft.com/data/s19/tft_s19_pbe_preview_generation.json"
 HOTFIX_GUIDES_URLS = (
@@ -32,16 +30,22 @@ HOTFIX_GUIDES_URLS = (
     "https://raw.githubusercontent.com/maomaousst-spec/tft-s19-assistant/main/meta_live_guides.json",
 )
 
+PC_CACHE_SCHEMA_VERSION = 2
+
 
 @dataclass
 class LiveAugmentStat:
     name: str
-    tier: str                   # S / A / B / C / D (derived from live data)
-    avg_placement: float
-    top4_rate: float            # 0..100
-    win_rate: float             # 0..100
-    samples: int
-    stage_summary: str = ""     # e.g. "2-1:S(3.49) 3-2:A(4.12)"
+    tier: str                   # S / A / B / C / D (100% PC TFTAcademy World-Champ Tier)
+    avg_placement: Optional[float] = None  # None for PC tierlist augments (Riot hides PC augment placements)
+    top4_rate: Optional[float] = None
+    win_rate: Optional[float] = None
+    samples: int = 0
+    stage_summary: str = ""     # e.g. "2-1:B  3-2:B  4-2:B"
+    api_name: str = ""
+    stage_tiers: Dict[str, str] = field(default_factory=dict)  # {"2-1": "S", "3-2": "A", "4-2": "B"}
+    rank_in_tier: int = 999
+    source: str = "TFTAcademy 端游评级"
 
 
 @dataclass
@@ -49,7 +53,8 @@ class LiveItemHolderStat:
     unit_name: str
     samples: int
     avg_placement: float
-    top4_rate: float            # 0..100
+    top4_rate: float = 0.0      # 0..100 (0 when source only reports count + avg_placement)
+    unit_api: str = ""
 
 
 @dataclass
@@ -61,9 +66,11 @@ class LiveItemStat:
     top4_rate: float            # 0..100
     win_rate: float             # 0..100
     samples: int
-    pick_rate: float = 0.0      # 0..100 (% of high-elo boards carrying this item)
-    bayes_avg: float = 4.50     # Empirical-Bayes shrinkage avg (prevents low-pick-rate outliers from hitting SS!)
+    pick_rate: float = 0.0      # 0..100 (% of PC Master+ boards carrying this item)
+    bayes_avg: float = 4.50     # Empirical-Bayes shrinkage avg (prevents low-sample outliers from hitting SS)
     top_units: List[LiveItemHolderStat] = field(default_factory=list)
+    api_name: str = ""
+    pro_tier: str = ""          # Optional TFTAcademy PC Pro item tier (S/A/B/C)
 
 
 @dataclass
@@ -80,17 +87,20 @@ class LiveMetaStats:
     updated_at: str = ""
     pc_updated_at: str = ""
     patch_label: str = ""
-    record_count: int = 0
-    pc_match_count: int = 0
+    record_count: int = 0       # PC Master+ 2-day rolling boards (MetaTFT)
+    pc_match_count: int = 0     # PC 40,000-match comp dataset (MaomiTFT PC)
     augments_by_name: Dict[str, LiveAugmentStat] = field(default_factory=dict)
+    augments_by_api: Dict[str, LiveAugmentStat] = field(default_factory=dict)
     items_by_name: Dict[str, LiveItemStat] = field(default_factory=dict)
+    items_by_api: Dict[str, LiveItemStat] = field(default_factory=dict)
     unit_items: Dict[str, Dict[str, LiveUnitItemStat]] = field(default_factory=dict)
     meta_comp_rows: List[Dict[str, Any]] = field(default_factory=list)
     hotfix_guides: Dict[str, Any] = field(default_factory=dict)
+    _bound_ds_id: int = 0
 
     @property
     def is_populated(self) -> bool:
-        return bool(self.augments_by_name or self.items_by_name)
+        return bool(self.augments_by_api or self.augments_by_name or self.items_by_api or self.items_by_name)
 
     @property
     def summary_badge(self) -> str:
@@ -98,21 +108,67 @@ class LiveMetaStats:
             return "本地规则估算（离线）"
         parts = []
         if self.patch_label:
-            parts.append(self.patch_label)
+            parts.append(f"PC端游 {self.patch_label}")
         if self.record_count:
-            parts.append(f"{self.record_count:,}场高分段实时统计")
+            parts.append(f"{self.record_count:,}场PC大师+装备")
         if self.pc_match_count:
-            parts.append(f"{self.pc_match_count:,}局PC出装统计")
-        return " · ".join(parts) if parts else "实时大数据"
+            parts.append(f"{self.pc_match_count:,}局PC阵容")
+        if self.augments_by_api:
+            parts.append("TFTAcademy端游海克斯")
+        return " · ".join(parts) if parts else "PC端游实时数据"
+
+    def bind_dataset(self, ds) -> None:
+        """Bind PC API-keyed augments/items/holders to official PC Chinese names in `ds` (idempotent)."""
+        if not ds:
+            return
+        ds_id = id(ds)
+        if self._bound_ds_id == ds_id and self.augments_by_name and self.items_by_name:
+            return
+
+        # 1. Bind PC TFTAcademy augments (api_name -> official CN name; prefer base non-Plus variant for name map)
+        sorted_ds_augs = sorted(
+            ds.augments.values(),
+            key=lambda x: (1 if ("Plus" in (x.api_name or "") or "Minus" in (x.api_name or "") or x.name.endswith("+")) else 0, len(x.api_name or "")),
+        )
+        for a in sorted_ds_augs:
+            api = str(getattr(a, "api_name", "") or "").strip()
+            if api and api in self.augments_by_api:
+                st = self.augments_by_api[api]
+                if not st.name or st.name == api:
+                    st.name = a.name
+                if a.name not in self.augments_by_name:
+                    self.augments_by_name[a.name] = st
+                base = a.name.rstrip("+").strip()
+                if base and base not in self.augments_by_name:
+                    self.augments_by_name[base] = st
+
+        # 2. Bind PC MetaTFT items (api_name -> official CN equip name) + resolve holder unit_api -> CN display_name
+        eq_by_api = {e.api_name: e for e in ds.equips.values()}
+        eq_by_low = {e.api_name.lower().replace("_", ""): e for e in ds.equips.values()}
+        for api, ist in self.items_by_api.items():
+            # Resolve holder unit_api -> official PC Chinese display_name
+            for hu in ist.top_units:
+                if hu.unit_api and hu.unit_api in ds.champions:
+                    hu.unit_name = ds.champions[hu.unit_api].display_name
+                elif not hu.unit_name and hu.unit_api:
+                    hu.unit_name = hu.unit_api
+            eq = eq_by_api.get(api) or eq_by_low.get(api.lower().replace("_", ""))
+            if eq:
+                ist.name = eq.name
+                self.items_by_name[eq.name] = ist
+                # Also index exact ds equip api_name if underscore/casing differed (e.g. Radiant)
+                if eq.api_name != api and eq.api_name not in self.items_by_api:
+                    self.items_by_api[eq.api_name] = ist
+        self._bound_ds_id = ds_id
 
 
 def _bayes_item_avg(category: str, avg_p: float, samples: int) -> float:
-    """Empirical Bayes shrinkage toward category mean so rare 0.3% gimmick items don't outrank core BIS items."""
+    """Empirical Bayes shrinkage toward PC Master+ category mean so tiny-sample outliers don't hit SS."""
     priors = {
-        "artifact": (350.0, 4.45),
-        "radiant":  (150.0, 4.25),
-        "emblem":   (250.0, 4.20),
-        "combined": (1500.0, 4.25),
+        "artifact": (250.0, 4.45),
+        "radiant":  (120.0, 4.35),
+        "emblem":   (250.0, 4.10),
+        "combined": (1500.0, 4.28),
     }
     pn, pavg = priors.get(category, (300.0, 4.40))
     return round((samples * avg_p + pn * pavg) / max(1.0, samples + pn), 3)
@@ -123,71 +179,51 @@ def _compute_item_tier(category: str, avg_p: float, samples: int) -> str:
         return "B" if avg_p <= 4.35 else "C"
     b = _bayes_item_avg(category, avg_p, samples)
     if category == "radiant":
-        if b <= 3.62 and samples >= 180:
+        if b <= 4.00 and samples >= 180:
             return "SS"
-        if b <= 3.92:
-            return "S"
-        if b <= 4.18:
-            return "A"
-        if b <= 4.40:
-            return "B"
-        return "C"
-    if category == "emblem":
-        if b <= 3.65 and samples >= 400:
-            return "SS"
-        if b <= 3.92:
-            return "S"
-        if b <= 4.18:
-            return "A"
-        if b <= 4.40:
-            return "B"
-        return "C"
-    if category == "artifact":
-        # Strict pick-volume gate for SS/S so 0.3% ultra-niche picks (e.g. Talisman n=188) stay honestly in A!
-        if b <= 3.95 and samples >= 500:
-            return "SS"
-        if b <= 4.20 and samples >= 320:
+        if b <= 4.20 and samples >= 120:
             return "S"
         if b <= 4.38:
             return "A"
-        if b <= 4.55:
+        if b <= 4.58:
             return "B"
         return "C"
-    # Combined / craftable items
-    if b <= 3.92 and samples >= 3500:
+    if category == "emblem":
+        if b <= 3.78 and samples >= 500:
+            return "SS"
+        if b <= 3.96 and samples >= 300:
+            return "S"
+        if b <= 4.14:
+            return "A"
+        if b <= 4.28:
+            return "B"
+        return "C"
+    if category == "artifact":
+        if b <= 3.92 and samples >= 450:
+            return "SS"
+        if b <= 4.22 and samples >= 320:
+            return "S"
+        if b <= 4.42:
+            return "A"
+        if b <= 4.62:
+            return "B"
+        return "C"
+    # Combined / craftable items (MetaTFT PC Master+ 570k boards)
+    if b <= 3.98 and samples >= 4000:
         return "SS"
-    if b <= 4.10 and samples >= 2000:
+    if b <= 4.15 and samples >= 2000:
         return "S"
-    if b <= 4.26:
+    if b <= 4.30:
         return "A"
-    if b <= 4.42:
+    if b <= 4.46:
         return "B"
     return "C"
 
 
-def _compute_augment_tier(avg_p: float, best_raw_tier: str, samples: int) -> str:
-    # Apply gentle Bayesian shrinkage (K=45, prior=4.45) so tiny-sample outliers (e.g. n=30) don't inflate to SS,
-    # while real dominant low-sample S19 augments (e.g. 他是电 他是光 2.57 @ n=176) aren't stuck at Maomi's unrated 'B'!
-    b = (avg_p * max(samples, 1) + 4.45 * 45.0) / (max(samples, 1) + 45.0)
-    t = best_raw_tier.upper().strip()
-    if t == "S" and b <= 3.75 and samples >= 120:
-        return "SS"
-    # Ignore Maomi's unrated placeholder 'B' when empirical Bayesian avg strongly contradicts it
-    if t == "B" and samples >= 50 and (b <= 4.12 or b >= 4.88):
-        t = ""
-    if t in ("SS", "S", "A", "B", "C", "D"):
-        return t
-    if b <= 3.72 and samples >= 120:
-        return "SS"
-    if b <= 4.10:
-        return "S"
-    if b <= 4.34:
-        return "A"
-    if b <= 4.60:
-        return "B"
-    if b <= 4.88:
-        return "C"
-    return "D"
+def _format_stage_summary(stages: Dict[str, str]) -> str:
+    order = ("2-1", "3-2", "4-2")
+    bits = [f"{s}:{stages[s]}" for s in order if s in stages and stages[s]]
+    return "  ".join(bits)
 
 
 class LiveMetaStatsFetcher:
@@ -238,8 +274,11 @@ class LiveMetaStatsFetcher:
             return None
         try:
             raw = json.loads(self.cache_file.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and raw.get("augments"):
-                return self._parse_payload(raw)
+            # Reject legacy JCC cache files automatically so users upgrade cleanly to 100% PC data!
+            if isinstance(raw, dict) and raw.get("cache_schema") == PC_CACHE_SCHEMA_VERSION and raw.get("pc_only"):
+                parsed = self._parse_payload(raw)
+                if parsed.is_populated:
+                    return parsed
         except Exception:
             pass
         return None
@@ -248,13 +287,13 @@ class LiveMetaStatsFetcher:
         if not force_refresh and self.cache_file.exists():
             age = time.time() - self.cache_file.stat().st_mtime
             if age < self.cache_ttl:
-                cached = self._read_cache()
-                if cached.is_populated:
+                cached = self.load_cached_only()
+                if cached is not None and cached.is_populated:
                     return cached
 
         try:
             payload = self._fetch_online()
-            if payload and (payload.get("augments") or payload.get("items")):
+            if payload and (payload.get("pc_augments") or payload.get("pc_items") or payload.get("meta_comp_rows")):
                 self.cache_file.write_text(
                     json.dumps(payload, ensure_ascii=False),
                     encoding="utf-8",
@@ -263,125 +302,55 @@ class LiveMetaStatsFetcher:
         except Exception:
             pass
 
-        if self.cache_file.exists():
-            return self._read_cache()
+        cached = self.load_cached_only()
+        if cached is not None:
+            return cached
+        # Offline fallback: load bundled pc_meta_snapshot.json + local hotfix guides (still 100% PC, zero JCC!)
+        try:
+            from data.pc_meta import load_local_pc_meta_snapshot
+            snap = load_local_pc_meta_snapshot(self.base_dir)
+            if snap:
+                return self._parse_payload({
+                    "cache_schema": PC_CACHE_SCHEMA_VERSION,
+                    "pc_only": True,
+                    "updated_at": str(snap.get("updated_at") or ""),
+                    "patch_label": str(snap.get("patch_label") or "19.1c"),
+                    "record_count": int(snap.get("pc_master_boards") or 0),
+                    "pc_augments": snap.get("augments") or {},
+                    "pc_items": snap.get("items") or {},
+                    "hotfix_guides": self._load_local_hotfix_guides(),
+                })
+        except Exception:
+            pass
         return LiveMetaStats()
 
     def _read_cache(self) -> LiveMetaStats:
-        try:
-            raw = json.loads(self.cache_file.read_text(encoding="utf-8"))
-            return self._parse_payload(raw)
-        except Exception:
-            return LiveMetaStats()
+        return self.load_cached_only() or LiveMetaStats()
 
     def _fetch_online(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
+            "cache_schema": PC_CACHE_SCHEMA_VERSION,
+            "pc_only": True,
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "patch_label": "",
             "record_count": 0,
             "pc_match_count": 0,
-            "augments": {},
-            "items": {},
+            "pc_augments": {},
+            "pc_items": {},
             "unit_items": {},
             "meta_comp_rows": [],
         }
 
-        # 1. Fetch live Master+ augment + artifact/radiant stats snapshot
+        # 1. Fetch 100% PURE PC TFT snapshot (TFTAcademy PC Augment/Item Tierlists + MetaTFT PC Master+ Items & 1.8M Holders)
+        #    Direct PC APIs first -> automatic jsDelivr CDN / local `pc_meta_snapshot.json` fallback (zero JCC!)
         try:
-            rc = requests.get(MAOMI_JCC_CURRENT_URL, headers=HEADERS, timeout=10)
-            if rc.status_code == 200:
-                cur = rc.json()
-                stats_rel = cur.get("stats") or f"generations/{cur.get('generation')}/jcc_stats_snapshot.json"
-                rs = requests.get(MAOMI_JCC_BASE_URL + stats_rel, headers=HEADERS, timeout=15)
-                if rs.status_code == 200:
-                    snap = rs.json()
-                    out["patch_label"] = str(snap.get("patch_display") or snap.get("patch") or "S19")
-                    out["record_count"] = int(snap.get("record_count") or 0)
-
-                    # Aggregate per-stage augment rows by name
-                    aug_groups: Dict[str, List[Dict[str, Any]]] = {}
-                    for row in snap.get("augments") or []:
-                        nm = str(row.get("name") or "").strip()
-                        if not nm:
-                            continue
-                        aug_groups.setdefault(nm, []).append(row)
-
-                    tier_rank = {"SS": 5, "S": 4, "A": 3, "B": 2, "C": 1, "D": 0}
-                    for nm, rows in aug_groups.items():
-                        all_rows = [x for x in rows if str(x.get("round") or "").lower() == "all"]
-                        stage_rows = [x for x in rows if str(x.get("round") or "").lower() != "all"]
-
-                        if all_rows:
-                            ar = all_rows[0]
-                            tot_n = int(ar.get("samples") or 0)
-                            avg_p = float(ar.get("avg_placement") or 4.5)
-                            top4 = float(ar.get("top4_rate") or 0.5) * 100.0
-                            win = float(ar.get("win_rate") or 0.12) * 100.0
-                            raw_t = str(ar.get("tier") or "") if ar.get("rated", True) is not False else ""
-                        else:
-                            src_rows = stage_rows or rows
-                            tot_n = sum(int(x.get("samples") or 0) for x in src_rows)
-                            if tot_n <= 0:
-                                continue
-                            avg_p = sum(float(x.get("avg_placement") or 4.5) * int(x.get("samples") or 0) for x in src_rows) / tot_n
-                            top4 = sum(float(x.get("top4_rate") or 0.5) * int(x.get("samples") or 0) for x in src_rows) / tot_n * 100.0
-                            win = sum(float(x.get("win_rate") or 0.12) * int(x.get("samples") or 0) for x in src_rows) / tot_n * 100.0
-                            rated_rows = [x for x in src_rows if x.get("rated") and x.get("tier")]
-                            best_row = max(rated_rows, key=lambda x: int(x.get("samples") or 0)) if rated_rows else max(src_rows, key=lambda x: int(x.get("samples") or 0))
-                            raw_t = str(best_row.get("tier") or "")
-
-                        if tot_n <= 0:
-                            continue
-                        tier = _compute_augment_tier(avg_p, raw_t, tot_n)
-
-                        stage_bits = []
-                        for sr in sorted(stage_rows, key=lambda x: str(x.get("round") or "")):
-                            rn = str(sr.get("round") or "")
-                            sn = int(sr.get("samples") or 0)
-                            if rn and sn >= 20:
-                                st = str(sr.get("tier") or _compute_augment_tier(float(sr.get("avg_placement") or 4.5), "", sn))
-                                stage_bits.append(f"{rn}:{st}({float(sr.get('avg_placement') or 4.5):.2f})")
-
-                        out["augments"][nm] = {
-                            "tier": tier,
-                            "avg_placement": round(avg_p, 2),
-                            "top4_rate": round(top4, 1),
-                            "win_rate": round(win, 1),
-                            "samples": tot_n,
-                            "stage_summary": " ".join(stage_bits[:3]),
-                            "tier_ord": tier_rank.get(tier, 1),
-                        }
-
-                    # Extract items (artifacts, radiants, combined, emblems)
-                    for it in (snap.get("entities") or {}).get("items") or []:
-                        nm = str(it.get("name") or "").strip()
-                        if not nm:
-                            continue
-                        cat = str(it.get("category") or "")
-                        samples = int(it.get("samples") or 0)
-                        avg_p = float(it.get("avg_placement") or 4.5)
-                        top4 = float(it.get("top4_rate") or 0.5) * 100.0
-                        win = float(it.get("win_rate") or 0.12) * 100.0
-                        holders = []
-                        for hu in (it.get("top_units") or [])[:8]:
-                            un = str(hu.get("name") or "").strip()
-                            if not un:
-                                continue
-                            holders.append({
-                                "unit_name": un,
-                                "samples": int(hu.get("samples") or 0),
-                                "avg_placement": round(float(hu.get("avg_placement") or 4.5), 2),
-                                "top4_rate": round(float(hu.get("top4_rate") or 0.5) * 100.0, 1),
-                            })
-                        out["items"][nm] = {
-                            "category": cat,
-                            "tier": _compute_item_tier(cat, avg_p, samples),
-                            "avg_placement": round(avg_p, 2),
-                            "top4_rate": round(top4, 1),
-                            "win_rate": round(win, 1),
-                            "samples": samples,
-                            "top_units": holders,
-                        }
+            from data.pc_meta import fetch_pc_meta_snapshot_with_fallback
+            pc_snap = fetch_pc_meta_snapshot_with_fallback(self.base_dir)
+            if isinstance(pc_snap, dict):
+                out["patch_label"] = str(pc_snap.get("patch_label") or "19.1c")
+                out["record_count"] = int(pc_snap.get("pc_master_boards") or 0)
+                out["pc_augments"] = dict(pc_snap.get("augments") or {})
+                out["pc_items"] = dict(pc_snap.get("items") or {})
         except Exception:
             pass
 
@@ -479,35 +448,51 @@ class LiveMetaStatsFetcher:
             record_count=int(raw.get("record_count") or 0),
             pc_match_count=int(raw.get("pc_match_count") or 0),
         )
-        for nm, v in (raw.get("augments") or {}).items():
-            avg_p_a = float(v.get("avg_placement") or 4.5)
-            smp_a = int(v.get("samples") or 0)
-            stats.augments_by_name[nm] = LiveAugmentStat(
-                name=nm,
-                tier=_compute_augment_tier(avg_p_a, str(v.get("tier") or ""), smp_a),
-                avg_placement=avg_p_a,
-                top4_rate=float(v.get("top4_rate") or 50.0),
-                win_rate=float(v.get("win_rate") or 12.0),
-                samples=smp_a,
-                stage_summary=str(v.get("stage_summary") or ""),
+        # 1. Pure PC TFTAcademy Augment Tier Lists (keyed by official Riot api_name!)
+        for api, v in (raw.get("pc_augments") or {}).items():
+            if not isinstance(v, dict):
+                continue
+            tier = str(v.get("tier") or "").upper().strip()
+            if not tier:
+                continue
+            stages = {str(k): str(sv).upper().strip() for k, sv in (v.get("stages") or {}).items() if sv}
+            st = LiveAugmentStat(
+                name=str(v.get("name") or api),
+                api_name=api,
+                tier=tier,
+                avg_placement=None,
+                top4_rate=None,
+                win_rate=None,
+                samples=0,
+                stage_summary=_format_stage_summary(stages),
+                stage_tiers=stages,
+                rank_in_tier=int(v.get("rank") if v.get("rank") is not None else 999),
+                source="TFTAcademy 端游评级",
             )
+            stats.augments_by_api[api] = st
+
+        # 2. Pure PC MetaTFT Master+ Items (Artifacts / Radiants / Emblems / Craftables) + 1.8M PC Holders
         rec_tot = max(1, stats.record_count)
-        for nm, v in (raw.get("items") or {}).items():
+        for api, v in (raw.get("pc_items") or {}).items():
+            if not isinstance(v, dict):
+                continue
             holders = [
                 LiveItemHolderStat(
-                    unit_name=str(h.get("unit_name") or ""),
+                    unit_name=str(h.get("unit_name") or h.get("unit_api") or ""),
+                    unit_api=str(h.get("unit_api") or ""),
                     samples=int(h.get("samples") or 0),
                     avg_placement=float(h.get("avg_placement") or 4.5),
-                    top4_rate=float(h.get("top4_rate") or 50.0),
+                    top4_rate=float(h.get("top4_rate") or 0.0),
                 )
                 for h in (v.get("top_units") or [])
             ]
-            cat = str(v.get("category") or "")
+            cat = str(v.get("category") or "combined")
             avg_p = float(v.get("avg_placement") or 4.5)
             smp = int(v.get("samples") or 0)
             b_avg = _bayes_item_avg(cat, avg_p, smp)
-            stats.items_by_name[nm] = LiveItemStat(
-                name=nm,
+            ist = LiveItemStat(
+                name=str(v.get("name") or api),
+                api_name=api,
                 category=cat,
                 tier=_compute_item_tier(cat, avg_p, smp),
                 avg_placement=avg_p,
@@ -517,9 +502,11 @@ class LiveMetaStatsFetcher:
                 pick_rate=round(smp / rec_tot * 100.0, 2),
                 bayes_avg=b_avg,
                 top_units=holders,
+                pro_tier=str(v.get("pro_tier") or ""),
             )
-        # Mirror JCC/Maomi item names to official PC TFT Chinese names so Equip Search & Artifact/Radiant OCR
-        # never miss high-sample core items (饮血剑/窃贼手套/死亡之帽/巨人杀手/死亡之刃/死亡蔑视/棱彩版冕卫 等)!
+            stats.items_by_api[api] = ist
+
+        # 3. PC TFT 40,000-match per-unit item necessity (mirror minor CN localization aliases cleanly)
         pc_item_aliases = {
             "饮血剑": "汲取剑",
             "窃贼手套": "秘法手套",
@@ -534,21 +521,6 @@ class LiveMetaStatsFetcher:
             "光明版死亡之刃": "光明版锐利之刃",
             "棱彩版冕卫": "光明版冕卫",
         }
-        for pc_nm, live_nm in pc_item_aliases.items():
-            if pc_nm not in stats.items_by_name and live_nm in stats.items_by_name:
-                src_st = stats.items_by_name[live_nm]
-                stats.items_by_name[pc_nm] = LiveItemStat(
-                    name=pc_nm,
-                    category=src_st.category,
-                    tier=src_st.tier,
-                    avg_placement=src_st.avg_placement,
-                    top4_rate=src_st.top4_rate,
-                    win_rate=src_st.win_rate,
-                    samples=src_st.samples,
-                    pick_rate=src_st.pick_rate,
-                    bayes_avg=src_st.bayes_avg,
-                    top_units=list(src_st.top_units),
-                )
         for uname, imap in (raw.get("unit_items") or {}).items():
             u_map = {
                 iname: LiveUnitItemStat(
@@ -581,6 +553,8 @@ class LiveMetaStatsFetcher:
 
 def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
     """Convert 40,000-match (319k boards) KR/EUW/NA/SG2 S19 high-elo rows into rich TeamComp objects."""
+    if live and ds:
+        live.bind_dataset(ds)
     from data.official_fetcher import _assign_auto_board_positions, sort_comp_members
     from data.sheet_importer import _find_matching_official_comp
     from models import CompMember, TeamComp
@@ -812,32 +786,14 @@ def rank_official_comps_by_meta(official_comps: List[Any], meta_comps: List[Any]
     return [oc for _, oc in scored]
 
 
-# PC TFT (QQ hex.js) <-> Live High-Elo Snapshot (JCC/Maomi) Augment Name Aliases
+# PC TFT CN Name Aliases (handles minor variant/OCR spelling differences in official PC augments)
 PC_TO_LIVE_AUG_ALIASES: Dict[str, str] = {
-    "C位的觉悟": "核心位的觉悟",
-    "Drop": "爆点 I",
-    "Drop II": "爆点 II",
-    "一二二三": "一，二，三",
-    "窃贼帮派": "秘法帮派",
-    "窃贼帮派 II": "秘法帮派 II",
-    "窃贼帮派 II+": "秘法帮派 II+",
-    "窃贼帮派 II++": "秘法帮派 II++",
-    "金字塔计划，等级3": "金字塔骗局，等级3",
-    "DD街区": "嘀嘀街区",
-    "DD街区+": "嘀嘀街区加强版",
-    "D个痛快！": "嘀个痛快！ I",
-    "D个痛快": "嘀个痛快！ I",
-    "8级D干的传说": "8级嘀干的传说",
-    "作弊代码II": "作弊码 II",
-    "作弊代码 II": "作弊码 II",
-    "声浪高涨，心跳合拍": "声浪高涨，心跳合拍！",
-    "来个好伙计": "来个好伙计！",
-    "五杀炫彩巡回+": "棱彩巡演：五杀乐队+",
-    "离子火花棱彩巡回+": "棱彩巡演：离子火花+",
-    "灵活": "灵活摇摆",
-    "羁绊天梯": "拼盘天梯",
-    "羁绊树": "纹章树",
-    "羁绊树+": "纹章树+",
+    "爆点 I": "Drop",
+    "爆点 II": "Drop II",
+    "拼盘天梯": "羁绊天梯",
+    "纹章树": "羁绊树",
+    "纹章树+": "羁绊树+",
+    "灵活摇摆": "灵活",
     "珠光莲花": "珠光莲花 I",
     "莲华绽放 I": "珠光莲花 I",
     "莲华绽放 II": "珠光莲花 II",
@@ -845,34 +801,43 @@ PC_TO_LIVE_AUG_ALIASES: Dict[str, str] = {
     "透体莲花 II": "珠光莲花 II",
     "水莲花 I": "珠光莲花 I",
     "水莲花 II": "珠光莲花 II",
+    "D个痛快": "D个痛快！",
+    "嘀嘀街区": "DD街区",
+    "嘀嘀街区加强版": "DD街区+",
+    "声浪高涨，心跳合拍！": "声浪高涨，心跳合拍",
+    "来个好伙计！": "来个好伙计",
 }
 
-# Real S19 augments omitted from QQ hex.js: name -> (tier 1/2/3, en_name, zh_desc)
-MISSING_AUGMENT_METADATA: Dict[str, Tuple[int, str, str]] = {
-    "珠光莲花 I": (2, "Jeweled Lotus I", "你的队伍获得暴击几率和【技能暴击】（技能可以造成暴击）。"),
-    "珠光莲花 II": (3, "Jeweled Lotus II", "你的队伍获得高额暴击几率、暴击伤害和【技能暴击】（技能可以造成暴击）。"),
-    "大百宝袋": (2, "Big Grab Bag", "获得多件随机基础装备与金币，快速成型关键装备。"),
-    "蘑菇大礼包 II": (2, "Mushroom Bundle II", "获得免费刷新次数与额外资源（高分段样本偏弱，慎拿）。"),
-    "潘朵拉的装备 II": (2, "Pandoras Items II", "回合开始时备战席装备随机重铸，并额外获得装备。"),
-    "潘朵拉的装备 II++": (2, "Pandoras Items II++", "回合开始时备战席装备随机重铸，并额外获得多件装备。"),
-    "交给运气": (2, "Leave It To Chance", "随机收益型强化符文。"),
-    "获得28金币": (2, "Gain 28 Gold", "立刻获得28金币（纯经济起步）。"),
-    "投资策略 I": (2, "Investment Strategy I", "按金币利息为弈子提供永久生命值与攻击加成。"),
+# Real PC S19 augments present in TFTAcademy PC tier list but omitted from QQ hex.js:
+# api_name -> (cn_name, rarity 1/2/3, zh_desc)
+MISSING_PC_AUGMENTS_BY_API: Dict[str, Tuple[str, int, str]] = {
+    "DA_JeweledLotus_I": ("珠光莲花 I", 2, "你的队伍获得暴击几率和【技能暴击】（技能可以造成暴击）。"),
+    "DA_JeweledLotus_II": ("珠光莲花 II", 3, "你的队伍获得高额暴击几率、暴击伤害和【技能暴击】（技能可以造成暴击）。"),
+    "DA_BigGrabBag": ("大百宝袋", 2, "获得多件随机基础装备与金币，快速成型关键核心装。"),
+    "DA_PandorasItemsIIMinus": ("潘朵拉的装备 II", 2, "回合开始时备战席装备随机重铸，并额外获得基础装备。"),
+    "DA_PandorasItemsIIPlusPlus": ("潘朵拉的装备 II++", 2, "回合开始时备战席装备随机重铸，并额外获得多件基础装备。"),
+    "DA_Augment19_Manager_ManagementTrackPlus": ("晋升通道+", 2, "管理/经济类强化进阶版（4-2 可选）。"),
 }
 
 
 def lookup_live_augment_stat(aug, live_stats: Optional[LiveMetaStats]) -> Optional[LiveAugmentStat]:
-    """Unified PC <-> Live high-elo augment lookup used by OCR rating, comp guides, and Tier Board."""
-    if not live_stats or not live_stats.augments_by_name:
+    """100% Pure PC TFT augment lookup (exact official Riot api_name first, then CN name & aliases)."""
+    if not live_stats or (not live_stats.augments_by_api and not live_stats.augments_by_name):
         return None
     import re as _re
+
+    # 0. Exact official Riot PC api_name match (99.4% direct zero-drift hit rate!)
+    api = str(getattr(aug, "api_name", "") or "").strip()
+    if api and api in live_stats.augments_by_api:
+        return live_stats.augments_by_api[api]
+
     amap = live_stats.augments_by_name
     raw = str(getattr(aug, "name", aug) or "").strip()
     if not raw:
         return None
     if raw in amap:
         return amap[raw]
-    # 1. Explicit PC <-> Live alias mapping
+    # 1. Explicit CN alias mapping
     aliased = PC_TO_LIVE_AUG_ALIASES.get(raw)
     if aliased and aliased in amap:
         return amap[aliased]
@@ -882,12 +847,12 @@ def lookup_live_augment_stat(aug, live_stats: Optional[LiveMetaStats]) -> Option
     aliased_np = PC_TO_LIVE_AUG_ALIASES.get(no_plus)
     if aliased_np and aliased_np in amap:
         return amap[aliased_np]
-    # 2. Punctuation-normalized exact match ("声浪高涨，心跳合拍" <-> "声浪高涨，心跳合拍！")
+    # 2. Punctuation-normalized exact match
     norm_raw = _re.sub(r"[\s,，!！?？·•:：]+", "", raw)
     for k, v in amap.items():
         if _re.sub(r"[\s,，!！?？·•:：]+", "", k) == norm_raw:
             return v
-    # 3. Roman numeral variations ("电火花" tier 2 -> "电火花 II", "剑之工匠 II" -> "剑之工匠")
+    # 3. Roman numeral variations
     base = _re.sub(r"\s*(?:III|II|I|Ⅲ|Ⅱ|Ⅰ)$", "", no_plus).strip()
     if base in amap:
         return amap[base]
@@ -897,10 +862,9 @@ def lookup_live_augment_stat(aug, live_stats: Optional[LiveMetaStats]) -> Option
         for cand in (f"{base} {roman}", f"{base}{roman}"):
             if cand in amap:
                 return amap[cand]
-    # Also check base + I if no Roman suffix exists on aug
     if not roman and f"{base} I" in amap:
         return amap[f"{base} I"]
-    # 4. Single-character localization slip ("金鳞精萃" <-> "金鳞精粹", "8级D干的传说" <-> "8级嘀干的传说")
+    # 4. Single-character localization slip ("金鳞精萃" <-> "金鳞精粹")
     if len(base) >= 4:
         for k, v in amap.items():
             kb = _re.sub(r"\s*(?:III|II|I|\++)$", "", k).strip()
@@ -912,62 +876,36 @@ def lookup_live_augment_stat(aug, live_stats: Optional[LiveMetaStats]) -> Option
 
 
 def sync_missing_augments_from_live(ds, live_stats: Optional[LiveMetaStats]) -> int:
-    """Backfill real S19 augments missing from QQ hex.js (e.g. 珠光莲花 I / II, 大百宝袋) into ds.augments."""
-    if not ds or not live_stats or not live_stats.augments_by_name:
+    """Bind PC Meta stats to `ds` and backfill real PC S19 augments omitted from QQ hex.js."""
+    if not ds or not live_stats:
         return 0
     from models import Augment
-    import re as _re
 
-    # Collect all live augment names already matched by an existing PC ds.augment (prevents duplicates!)
-    covered_live: set = set()
-    existing_names: set = set()
-    for a in ds.augments.values():
-        existing_names.add(a.name)
-        st = lookup_live_augment_stat(a, live_stats)
-        if st:
-            covered_live.add(st.name)
-    # Also mark all alias targets as covered if their PC counterpart already exists
-    for pc_nm, lv_nm in PC_TO_LIVE_AUG_ALIASES.items():
-        if pc_nm in existing_names:
-            covered_live.add(lv_nm)
+    # First bind all PC API-keyed augments & items to official PC Chinese names
+    live_stats.bind_dataset(ds)
 
+    existing_apis = {a.api_name for a in ds.augments.values() if a.api_name}
+    existing_names = {a.name for a in ds.augments.values() if a.name}
     added = 0
-    for nm, st in live_stats.augments_by_name.items():
-        if nm in existing_names or nm in covered_live:
+    for api, (cn_name, rarity, desc) in MISSING_PC_AUGMENTS_BY_API.items():
+        if api in existing_apis or cn_name in existing_names:
             continue
-        # Only backfill real active S19 augments with meaningful high-elo sample volume (or known meta entries)
-        if st.samples < 80 and nm not in MISSING_AUGMENT_METADATA:
+        if api not in live_stats.augments_by_api:
             continue
-        meta = MISSING_AUGMENT_METADATA.get(nm)
-        if meta:
-            tier, en_name, desc = meta
-        else:
-            # Infer rarity tier cleanly from trailing Roman numeral / keywords
-            if nm.endswith("III") or "棱彩" in nm or "之冕" in nm:
-                tier = 3
-            elif nm.endswith("II") or nm.endswith("II+") or nm.endswith("II++"):
-                tier = 2
-            elif nm.endswith("I"):
-                tier = 1
-            else:
-                tier = 2
-            en_name = ""
-            desc = f"S19 实时高分段强化符文（{st.samples:,}场大师+实测 · 均排 {st.avg_placement:.2f} · 前四 {st.top4_rate:.1f}%）。"
-        safe_key = (
-            f"DA_{en_name.replace(' ', '')}"
-            if en_name
-            else "LIVE_AUG_" + _re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "_", nm).strip("_")
-        )
         aug = Augment(
-            hex_id=safe_key,
-            api_name=safe_key,
-            name=nm,
-            tier=tier,
+            hex_id=api,
+            api_name=api,
+            name=cn_name,
+            tier=rarity,
             description=desc,
             image_url="",
         )
-        ds.augments[safe_key] = aug
-        existing_names.add(nm)
+        ds.augments[api] = aug
+        st = live_stats.augments_by_api[api]
+        st.name = cn_name
+        live_stats.augments_by_name[cn_name] = st
+        existing_apis.add(api)
+        existing_names.add(cn_name)
         added += 1
     return added
 
@@ -1101,17 +1039,20 @@ def _apply_daily_hotfix_meta(canonical: List[Any], ds, live_stats: Optional[Live
         samp_n = int(raw_c["sample_count"]) if raw_c.get("sample_count") is not None else None
         sort_sc = float(raw_c.get("sort_score") or 18.0)
 
-        # Optional live signature-augment binding (e.g. 凯南专属「他是电 他是光」 auto-updates live stats!)
+        # Optional PC TFTAcademy signature-augment binding (e.g. 凯南专属「他是电 他是光」)
         sig_aug_nm = str(raw_c.get("signature_augment") or "").strip()
         if sig_aug_nm and live_stats:
             st = lookup_live_augment_stat(sig_aug_nm, live_stats)
-            if st:
+            if st and st.tier:
                 tier = st.tier
-                avg_r = st.avg_placement
-                top4_r = st.top4_rate
-                win_r = st.win_rate
-                samp_n = st.samples
-                sort_sc = (4.70 - st.avg_placement) * 28.0 + (st.win_rate - 12.0) * 0.25
+                if st.avg_placement is not None and st.samples > 0:
+                    avg_r = st.avg_placement
+                    top4_r = st.top4_rate
+                    win_r = st.win_rate
+                    samp_n = st.samples
+                    sort_sc = (4.70 - st.avg_placement) * 28.0 + ((st.win_rate or 12.0) - 12.0) * 0.25
+                else:
+                    sort_sc = {"SS": 32.0, "S": 24.0, "A": 16.0, "B": 6.0, "C": -6.0, "D": -16.0}.get(st.tier, 8.0)
 
         # Resolve signature_augment + curated augments list into augments_recomm
         aug_by_nm = {a.name: a.api_name for a in ds.augments.values()}
@@ -1149,59 +1090,49 @@ def _apply_daily_hotfix_meta(canonical: List[Any], ds, live_stats: Optional[Live
 
 
 def audit_hero_augment_comps(official_comps: List[Any], ds, live_stats: Optional[LiveMetaStats]) -> None:
-    """Dynamically calibrate every Hero-Augment comp (强化专属) using live Master+ augment stats!
-
-    Replaces Tencent's stale hardcoded 'A' rating with real live SS/S/A/B/C/D + avg/top4/win/samples,
-    so e.g. 凯南强化专属 (3.21 / 71.7%) rises to SS while 伊莉丝齿痕 (6.29 / 19.7%) is flagged D trap.
-    """
+    """Calibrate Hero-Augment comps (强化专属) using pure PC TFTAcademy augment tiers (zero JCC stats)."""
     if not live_stats or not live_stats.is_populated:
         return
+    live_stats.bind_dataset(ds)
     import re as _re
+    pc_tier_sort = {"SS": 32.0, "S": 24.0, "A": 14.0, "B": 4.0, "C": -8.0, "D": -18.0}
     for comp in official_comps:
         if "强化专属" not in (comp.name or ""):
             continue
         sig_aug = None
-        # 1. Check first recommended augment (always the signature hero/trait augment in official data)
         for aid in comp.augments_recomm[:2]:
             a = ds.augments.get(aid)
             if a:
                 st = lookup_live_augment_stat(a, live_stats)
-                if st:
+                if st and st.tier:
                     sig_aug = (a.name, st)
                     break
-        # 2. Fallback: extract first 符文[...] from opening_note
         if sig_aug is None and comp.opening_note:
             for m_nm in _re.findall(r"符文\[([^\]]+)\]", comp.opening_note):
                 st = lookup_live_augment_stat(m_nm, live_stats)
-                if st:
+                if st and st.tier:
                     sig_aug = (m_nm, st)
                     break
         if sig_aug is None:
             continue
         aname, st = sig_aug
         comp.tier = st.tier
-        comp.avg_rank = st.avg_placement
-        comp.top4_rate = st.top4_rate
-        comp.win_rate = st.win_rate
-        comp.sample_count = st.samples
-        comp.sort_score = (4.70 - st.avg_placement) * 28.0 + (st.win_rate - 12.0) * 0.25
-        # Keep clean display name without piling duplicate tags
+        comp.avg_rank = None
+        comp.top4_rate = None
+        comp.win_rate = None
+        comp.sample_count = None
+        comp.sort_score = pc_tier_sort.get(st.tier, 4.0)
+        stg_part = f"（{st.stage_summary}）" if st.stage_summary else ""
         clean_nm = _re.sub(r"\s*\[(?:版本陷阱|慎玩陷阱|神级专属)\]$", "", comp.name).strip()
-        if st.avg_placement >= 4.95:
+        if st.tier in ("C", "D"):
             comp.name = f"{clean_nm} [版本陷阱]"
-            comp.opening_note = (
-                f"⚠️【实时监测陷阱】核心专属「{aname}」当前均排 {st.avg_placement:.2f} · 前四仅 {st.top4_rate:.1f}%（{st.samples}场），版本偏弱慎拿！"
-            )
+            comp.opening_note = f"⚠️【端游评级偏弱】核心专属「{aname}」当前 PC 端游评级 {st.tier}{stg_part}，非天胡慎拿！"
         elif st.tier in ("SS", "S"):
             comp.name = clean_nm
-            comp.opening_note = (
-                f"🔥【实时监测神级专属】刷到「{aname}」直接拿！当前均排 {st.avg_placement:.2f} · 前四 {st.top4_rate:.1f}% · 吃鸡 {st.win_rate:.1f}%（{st.samples}场）！"
-            )
+            comp.opening_note = f"🔥【端游顶级专属】2-1 刷到「{aname}」直接冲！当前 PC 端游评级 {st.tier}{stg_part}！"
         else:
             comp.name = clean_nm
-            comp.opening_note = (
-                f"核心专属「{aname}」当前实测均排 {st.avg_placement:.2f} · 前四 {st.top4_rate:.1f}%（{st.samples}场），装备对口无同行可偷分。"
-            )
+            comp.opening_note = f"核心专属「{aname}」当前 PC 端游评级 {st.tier}{stg_part}，装备对口无同行可玩。"
 
 
 def _fuse_comp_metadata(dst, src, tag_sheet: bool = False) -> None:

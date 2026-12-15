@@ -159,6 +159,15 @@ class ChoiceAnalyzerWindow(QFrame):
                     )
                     if a.stage_summary:
                         st_text += f"  |  {a.stage_summary}"
+                elif a.stage_summary or "端游" in (a.data_source or ""):
+                    st_text = (
+                        f"PC Tier (TFTAcademy): {a.stage_summary or a.tier}"
+                        if is_en() else
+                        f"PC端游分阶段：{a.stage_summary or a.tier}（TFTAcademy 世界冠军榜）"
+                    )
+                else:
+                    st_text = ""
+                if st_text:
                     stl = QLabel(st_text)
                     stl.setWordWrap(True)
                     stl.setStyleSheet("color: #7AD7FF; font-size: 10px; font-weight: 600; border: none; background: transparent;")
@@ -166,7 +175,11 @@ class ChoiceAnalyzerWindow(QFrame):
 
                 if a.current_comp_fit:
                     fl = QLabel(a.current_comp_fit)
-                    fl.setStyleSheet("color: #FFD659; font-weight: 700; font-size: 11px; border: none; background: transparent;")
+                    fl.setWordWrap(True)
+                    is_warn = a.current_comp_fit.startswith(("⚠️", "💡"))
+                    fl.setStyleSheet(
+                        f"color: {'#FF9E57' if is_warn else '#FFD659'}; font-weight: 700; font-size: 11px; border: none; background: transparent;"
+                    )
                     cl.addWidget(fl)
 
                 dl = QLabel(a.summary)
@@ -400,7 +413,15 @@ class MetaTierDialog(QDialog):
         kw = self.search.text().strip().lower()
 
         if self._tab == "海克斯":
-            unique_augs = {a.name: a for a in self.ds.augments.values()}.values()
+            ordered_augs = sorted(
+                self.ds.augments.values(),
+                key=lambda x: (1 if ("Plus" in (x.api_name or "") or "Minus" in (x.api_name or "") or x.name.endswith("+")) else 0, len(x.api_name or "")),
+            )
+            unique_map = {}
+            for a in ordered_augs:
+                if a.name not in unique_map:
+                    unique_map[a.name] = a
+            unique_augs = unique_map.values()
             rated = [self.engine.rate_augment(a, self.current_comp) for a in unique_augs]
             rated.sort(key=lambda x: (-x.score, x.augment.name))
             shown = []
@@ -442,13 +463,26 @@ class MetaTierDialog(QDialog):
                     )
                     if a.stage_summary:
                         st_s += f" | {a.stage_summary}"
+                elif a.stage_summary or "端游" in (a.data_source or ""):
+                    st_s = (
+                        f"PC TFTAcademy: {a.stage_summary or a.tier}"
+                        if is_en() else
+                        f"PC端游分阶段：{a.stage_summary or a.tier} · TFTAcademy"
+                    )
+                else:
+                    st_s = ""
+                if st_s:
                     stl = QLabel(st_s)
                     stl.setWordWrap(True)
                     stl.setStyleSheet("color: #7AD7FF; font-size: 10px; font-weight: 600; border: none; background: transparent;")
                     cl.addWidget(stl)
                 if a.current_comp_fit:
                     fl = QLabel(a.current_comp_fit)
-                    fl.setStyleSheet("color: #7FFFC0; font-size: 10px; font-weight: 700; border: none; background: transparent;")
+                    fl.setWordWrap(True)
+                    is_warn = a.current_comp_fit.startswith(("⚠️", "💡"))
+                    fl.setStyleSheet(
+                        f"color: {'#FF9E57' if is_warn else '#7FFFC0'}; font-size: 10px; font-weight: 700; border: none; background: transparent;"
+                    )
                     cl.addWidget(fl)
                 dl = QLabel(a.summary)
                 dl.setWordWrap(True)
@@ -498,11 +532,11 @@ class MetaTierDialog(QDialog):
                 if it.avg_placement is not None and it.samples > 0:
                     rec_tot = max(1, self.engine.live_stats.record_count)
                     pick_p = it.samples / rec_tot * 100.0
-                    niche = " [小众]" if (self._tab == "神器" and pick_p < 0.50) else ""
+                    niche = " [小众]" if (self._tab == "神器" and it.samples < 300) else ""
                     stl = QLabel(
-                        f"Top4 {it.top4_rate:.0f}% · Win {it.win_rate:.0f}% · Avg {it.avg_placement:.2f} · Pick {pick_p:.1f}%{niche}"
+                        f"PC Top4 {it.top4_rate:.0f}% · Win {it.win_rate:.0f}% · Avg {it.avg_placement:.2f} · {it.samples:,}{niche}"
                         if is_en() else
-                        f"前四 {it.top4_rate:.0f}% · 吃鸡 {it.win_rate:.0f}% · 均排 {it.avg_placement:.2f} · 出场 {pick_p:.1f}%{niche}"
+                        f"PC大师+ 前四 {it.top4_rate:.0f}% · 吃鸡 {it.win_rate:.0f}% · 均排 {it.avg_placement:.2f} · {it.samples:,}场{niche}"
                     )
                     stl.setStyleSheet("color: #7AD7FF; font-size: 10px; font-weight: 600; border: none; background: transparent;")
                     cl.addWidget(stl)
@@ -629,8 +663,10 @@ class _FloatingChoicePill(QFrame):
 
         if a.avg_placement is not None and a.samples > 0:
             st = t("stat_fmt", avg=a.avg_placement, top4=a.top4_rate, win=(a.win_rate or 0.0), n=a.samples)
+        elif a.stage_summary:
+            st = f"PC: {a.stage_summary}" if is_en() else f"PC端游 · {a.stage_summary}"
         else:
-            st = "Curated Pick" if is_en() else f"{a.category} · 推荐参考"
+            st = f"PC {a.tier} · {a.category}" if is_en() else f"PC端游 {a.tier} · {a.category}"
         lbl_st = QLabel(st)
         lbl_st.setStyleSheet("color: #7AD7FF; font-size: 10px; font-weight: 700; border: none; background: transparent;")
         self._lay.addWidget(lbl_st)
@@ -638,7 +674,7 @@ class _FloatingChoicePill(QFrame):
         if a.current_comp_fit:
             fl = QLabel(a.current_comp_fit)
             fl.setWordWrap(True)
-            is_warn = a.current_comp_fit.startswith("⚠️")
+            is_warn = a.current_comp_fit.startswith(("⚠️", "💡"))
             fl.setStyleSheet(
                 f"color: {'#FF9E57' if is_warn else '#FFD659'}; font-size: 10px; font-weight: 700; border: none; background: transparent;"
             )

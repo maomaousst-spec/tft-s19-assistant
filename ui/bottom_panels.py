@@ -941,14 +941,24 @@ class BottomLeftWindow(_DraggableOverlayBase):
                         # Guard against noisy low-sample or weak-placement outliers
                         if hu.samples < 40 or hu.avg_placement > 4.40:
                             break
+                        hu_en = (
+                            f"{ch.label()} Top4 {hu.top4_rate:.0f}% · Avg {hu.avg_placement:.2f} ({hu.samples:,} games)"
+                            if hu.top4_rate > 0 else
+                            f"{ch.label()} PC Avg {hu.avg_placement:.2f} ({hu.samples:,} games)"
+                        )
+                        hu_zh = (
+                            f"{ch.display_name}佩戴：前四 {hu.top4_rate:.0f}% · 均排 {hu.avg_placement:.2f}（{hu.samples:,}场 PC）"
+                            if hu.top4_rate > 0 else
+                            f"{ch.display_name}佩戴：PC实测均排 {hu.avg_placement:.2f}（{hu.samples:,}场）"
+                        )
                         tip = (
                             f"[{st.tier} {'Artifact' if st.category == 'artifact' else 'Radiant'}] {eq.label()}\n"
-                            f"{ch.label()} Top4 {hu.top4_rate:.0f}% · Avg {hu.avg_placement:.2f} ({hu.samples} games)\n"
-                            f"Global Top4 {st.top4_rate:.0f}% · Win {st.win_rate:.0f}% · Avg {st.avg_placement:.2f}\n{eq.effect}"
+                            f"{hu_en}\n"
+                            f"PC Master+ Top4 {st.top4_rate:.0f}% · Win {st.win_rate:.0f}% · Avg {st.avg_placement:.2f}\n{eq.effect}"
                             if is_en() else
                             f"【{st.tier}级{'神器' if st.category == 'artifact' else '光明'}】{eq.name}\n"
-                            f"{ch.display_name}佩戴：前四 {hu.top4_rate:.0f}% · 均排 {hu.avg_placement:.2f}（{hu.samples}场）\n"
-                            f"全英雄统计：前四 {st.top4_rate:.0f}% · 吃鸡 {st.win_rate:.0f}% · 均排 {st.avg_placement:.2f}\n{eq.effect}"
+                            f"{hu_zh}\n"
+                            f"PC大师+全英雄：前四 {st.top4_rate:.0f}% · 吃鸡 {st.win_rate:.0f}% · 均排 {st.avg_placement:.2f}\n{eq.effect}"
                         )
                         if st.category == "artifact" and eq.api_name not in seen_art:
                             art_hits.append((hu.avg_placement, eq, tip))
@@ -1378,17 +1388,27 @@ class BottomLeftWindow(_DraggableOverlayBase):
             agrid.setHorizontalSpacing(5)
             agrid.setVerticalSpacing(4)
 
+            from data.live_stats import lookup_live_augment_stat
             s_aug = max(18, int(round(20 * s)))
             for idx_a, a in enumerate(aug_objs[:6]):
-                ast = live_stats.augments_by_name.get(a.name) if live_stats else None
-                tier_tag = ast.tier if (ast and ast.samples >= 20 and ast.tier in ("SS", "S", "A")) else ""
+                ast = lookup_live_augment_stat(a, live_stats) if live_stats else None
+                tier_tag = ast.tier if (ast and ast.tier in ("SS", "S", "A")) else ""
                 bd_col = "#FFD659" if tier_tag in ("SS", "S") else ("#C38FFF" if a.tier == 3 else "#4E6882")
-                st_txt = (
-                    (f"\nTop4 {ast.top4_rate:.0f}% · Win {ast.win_rate:.0f}% · Avg {ast.avg_placement:.2f} ({ast.samples:,})"
-                     if is_en() else
-                     f"\n高分段实时：前四 {ast.top4_rate:.0f}% · 吃鸡 {ast.win_rate:.0f}% · 均排 {ast.avg_placement:.2f}（{ast.samples:,}场）")
-                    if (ast and ast.samples >= 15) else ""
-                )
+                if ast and ast.avg_placement is not None and ast.samples >= 15:
+                    st_txt = (
+                        f"\nTop4 {ast.top4_rate:.0f}% · Win {ast.win_rate:.0f}% · Avg {ast.avg_placement:.2f} ({ast.samples:,})"
+                        if is_en() else
+                        f"\nPC实测：前四 {ast.top4_rate:.0f}% · 吃鸡 {ast.win_rate:.0f}% · 均排 {ast.avg_placement:.2f}（{ast.samples:,}场）"
+                    )
+                elif ast and ast.tier:
+                    stg_p = f" · {ast.stage_summary}" if ast.stage_summary else ""
+                    st_txt = (
+                        f"\nPC TFTAcademy Tier: {ast.tier}{stg_p}"
+                        if is_en() else
+                        f"\nPC端游评级：{ast.tier}{stg_p}（TFTAcademy 世界冠军榜）"
+                    )
+                else:
+                    st_txt = ""
                 atip = f"🔥 {'[Comp BIS Augment] ' if is_en() else '【当前阵容推荐海克斯】'}{a.label()}{st_txt}\n{a.description}"
 
                 chip = QFrame()

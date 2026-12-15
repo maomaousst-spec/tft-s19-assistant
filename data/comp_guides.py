@@ -492,10 +492,10 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
         if bracket_traits and not (bracket_traits & comp_active_traits):
             continue
         st = _lookup_live_aug(a, live_stats)
-        # Skip D/C-tier trap augments — INCLUDING weak trait emblems/crests (e.g. 非主流之环 5.97, K/DA之环 6.01, 海之歌之环 5.39)!
-        if st and st.samples >= 30 and st.avg_placement >= (4.65 if bracket_traits else 4.55):
+        # Skip PC C/D-tier weak augments so comp recommendations stay strictly S/A/B PC-verified!
+        if st and st.tier in ("C", "D"):
             continue
-        # Do not let unverified (no-stat) generic emblems crowd out proven S/A augments
+        # Do not let unverified (no-PC-rating) generic emblems crowd out proven PC S/A augments
         if st is None and bracket_traits and any(k in a.name for k in ("之环", "之冕", "之魂", "棱彩巡演")):
             continue
 
@@ -529,9 +529,9 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
         if sc <= 0:
             continue
 
-        # 3. Bounded live performance tie-breaker (clamped ±7 so global SS augments never overwrite every comp's identity!)
-        if st and st.samples >= 20:
-            sc += max(-7.0, min(7.0, (4.45 - st.avg_placement) * 9.0))
+        # 3. Bounded PC TFTAcademy tier tie-breaker (clamped ±6 so comp synergy stays primary)
+        if st and st.tier:
+            sc += {"SS": 7.0, "S": 6.0, "A": 2.5, "B": -1.5, "C": -5.0, "D": -7.0}.get(st.tier, 0.0)
         else:
             sc -= 3.0
 
@@ -550,7 +550,7 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
 
 # Curated S19 entry preconditions (前置条件) & sleeper/niche strong plays for the big Tier Board!
 _PRECONDITION_RULES: List[Tuple[Tuple[str, ...], str]] = [
-    (("凯南强化专属",), "必拿凯南专属海克斯「他是电 他是光」（高分段 SS 级，前四率 68.5% / 吃鸡 28.4%！），配法爆/正义/夜刃冷门暴打全员。"),
+    (("凯南强化专属",), "必拿凯南专属海克斯「他是电 他是光」（端游 A 级强势英雄专属），配法爆/正义/夜刃走 6 护卫体系冷门暴打全员。"),
     (("鳄鱼强化专属",), "拿到雷克顿英雄专属「救生员值班中」+ 物理战士装（饮血/血手/正义/无尽）且开局海之歌来牌顺再玩。"),
     (("瑟提强化专属",), "拿到瑟提英雄专属「爆梗重拳」+ 泰坦/饮血/血手再冲，适合冷门偷分。"),
     (("奥拉夫强化专属",), "拿到奥拉夫英雄专属「狂斧渐强音」+ 物理攻速装（羊刀/无尽/轻语）再玩，无专属不强玩。"),
@@ -705,9 +705,11 @@ def build_live_sleeper_spotlights(
 
 
     import re as _re
+    live_stats.bind_dataset(ds)
+    _t_ord = {"SS": 0, "S": 1, "A": 2, "B": 3, "C": 4, "D": 5}
 
-    # 1. Top Live Hero-Exclusive Augments (auto-adapts whenever a hotfix buffs/nerfs a hero augment!)
-    hero_hits: List[Tuple[float, str, str, object]] = []
+    # 1. Top PC Hero-Exclusive Augments (pure PC TFTAcademy tiers, zero JCC!)
+    hero_hits: List[Tuple[int, int, str, str, object]] = []
     seen_hero_nm: Set[str] = set()
     for a in ds.augments.values():
         desc = a.description or ""
@@ -716,22 +718,23 @@ def build_live_sleeper_spotlights(
         base = a.name.rstrip("+").strip()
         if base in seen_hero_nm:
             continue
-        st = live_stats.augments_by_name.get(a.name) or live_stats.augments_by_name.get(base)
-        if not st or st.samples < 30:
+        st = _lookup_live_aug(a, live_stats)
+        if not st or not st.tier:
             continue
         m_h = _re.search(r"你最强大的那个【([^】]+)】", desc)
         hero_nm = m_h.group(1) if m_h else ""
         seen_hero_nm.add(base)
-        hero_hits.append((st.avg_placement, hero_nm, a.name, st))
+        hero_hits.append((_t_ord.get(st.tier, 4), int(getattr(st, "rank_in_tier", 999)), hero_nm, a.name, st))
 
-    hero_hits.sort(key=lambda x: x[0])
-    for avg_p, hero_nm, aug_nm, st in hero_hits[:2]:
-        if avg_p <= 4.35:
+    hero_hits.sort(key=lambda x: (x[0], x[1]))
+    for t_idx, _, hero_nm, aug_nm, st in hero_hits[:2]:
+        if st.tier in ("SS", "S", "A"):
+            stg_s = f" · 分阶段 {st.stage_summary}" if st.stage_summary else ""
             out.append({
-                "tag": f"{st.tier} 英雄专属",
+                "tag": f"{st.tier} 端游英雄专属",
                 "title": f"{hero_nm}英雄专属 ·「{aug_nm}」",
-                "stats": f"实时均排 {st.avg_placement:.2f} · 前四 {st.top4_rate:.1f}% · 吃鸡 {st.win_rate:.1f}%（{st.samples:,}场）",
-                "precondition": f"2-1 刷到「{aug_nm}」且装备对口直接拿！当前版本高分段冷门强势英雄专属。",
+                "stats": f"PC端游 TFTAcademy 评级：{st.tier}{stg_s}",
+                "precondition": f"2-1 刷到「{aug_nm}」且装备对口可冲！当前端游表现最好的英雄专属之一。",
                 "guide": f"围绕三星{hero_nm}配核心输出/续航装（点右侧「选用关联阵容」查看完整出装与站位）。",
                 "search_comp": f"{hero_nm}强化专属" if any(f"{hero_nm}强化专属" in c.name for c in all_comps) else hero_nm,
             })
@@ -755,13 +758,13 @@ def build_live_sleeper_spotlights(
         out.append({
             "tag": "大成天花板" if is_cap else "冷门高胜黑马",
             "title": f"{clean_nm}（出场仅 {sc.pick_rate:.1f}%）",
-            "stats": f"实时均排 {sc.avg_rank:.2f} · 前四 {sc.top4_rate:.1f}% · 吃鸡 {sc.win_rate:.1f}%（{sc.sample_count or 0:,}场）",
+            "stats": f"PC实时均排 {sc.avg_rank:.2f} · 前四 {sc.top4_rate:.1f}% · 吃鸡 {sc.win_rate:.1f}%（{sc.sample_count or 0:,}场）",
             "precondition": get_comp_precondition(sc, ds, live_stats),
             "guide": f"前期：{sc.early_info or '连胜保血过渡'}  |  节奏：{sc.d_time or '稳血上人口成型'}",
             "search_comp": clean_nm.split("·")[0],
         })
 
-    # 3. Live Top Artifact / Tank-Carry God Combo (dynamically checks Nasus + overall top live Artifact holder!)
+    # 3. Live Top PC Artifact / Tank-Carry God Combo (MetaTFT PC 1.8M-game unit-item stats!)
     nasus_bits = []
     for iname in ("探索者的护臂", "飞升护符", "光明版大天使之杖", "大天使之杖", "泰坦的坚决"):
         ist = live_stats.items_by_name.get(iname)
@@ -769,12 +772,12 @@ def build_live_sleeper_spotlights(
             continue
         for h in ist.top_units:
             if h.unit_name == "内瑟斯" and h.samples >= 40 and h.avg_placement <= 4.25:
-                nasus_bits.append((h.avg_placement, iname, h.top4_rate, h.samples))
+                nasus_bits.append((h.avg_placement, iname, h.samples))
                 break
     if nasus_bits:
         nasus_bits.sort(key=lambda x: x[0])
         top_n = nasus_bits[:3]
-        stat_str = " · ".join(f"{nm} 前四 {t4:.1f}%({smp}场)" for _, nm, t4, smp in top_n)
+        stat_str = " · ".join(f"{nm} PC均排 {avg_h:.2f}({smp:,}场)" for avg_h, nm, smp in top_n)
         out.append({
             "tag": "神器战神",
             "title": "狗头（内瑟斯）· 神器/大天使战神玩法",
@@ -784,30 +787,30 @@ def build_live_sleeper_spotlights(
             "search_comp": "古典乐",
         })
 
-    # Also find the #1 non-Nasus Artifact-Champion combo in current live data!
-    best_art_combo: Optional[Tuple[float, str, str, float, int]] = None
+    # Also find the #1 non-Nasus Artifact-Champion combo in PC MetaTFT 1.8M-game stats!
+    best_art_combo: Optional[Tuple[float, str, str, int]] = None
     for iname, ist in live_stats.items_by_name.items():
-        if ist.category != "artifact" or ist.samples < 250:
+        if ist.category != "artifact" or ist.samples < 300:
             continue
         for h in ist.top_units[:3]:
-            if h.unit_name == "内瑟斯" or h.samples < 80:
+            if h.unit_name == "内瑟斯" or h.samples < 500:
                 continue
             if best_art_combo is None or h.avg_placement < best_art_combo[0]:
-                best_art_combo = (h.avg_placement, h.unit_name, iname, h.top4_rate, h.samples)
-    if best_art_combo and best_art_combo[0] <= 4.10:
-        avg_h, uname, iname, t4_h, smp_h = best_art_combo
+                best_art_combo = (h.avg_placement, h.unit_name, iname, h.samples)
+    if best_art_combo and best_art_combo[0] <= 4.05:
+        avg_h, uname, iname, smp_h = best_art_combo
         out.append({
-            "tag": "实时神器天配",
+            "tag": "PC实时神器天配",
             "title": f"{uname} +「{iname}」",
-            "stats": f"实测持装均排 {avg_h:.2f} · 前四 {t4_h:.1f}%（{smp_h:,}场大师+样本）",
-            "precondition": f"神器锻造器刷到「{iname}」时，当前版本给【{uname}】契合度断层领先！",
+            "stats": f"MetaTFT PC实测持装均排 {avg_h:.2f}（{smp_h:,}场样本）",
+            "precondition": f"神器锻造器刷到「{iname}」时，当前 PC 版本给【{uname}】契合度断层领先！",
             "guide": f"可优先围绕 {uname} 所在体系转阵（点击右侧按钮直接切到包含 {uname} 的高胜率阵容）。",
             "search_comp": uname,
         })
 
-    # 4. Top Live Trait-Exclusive Power Augment (e.g. 夜空正被点亮 / 棱彩巡演 / 刷新.exe)
+    # 4. Top PC Trait-Exclusive Power Augment (pure PC TFTAcademy S-tier!)
     all_trait_names = {tr.name for tr in ds.traits.values() if tr.name and len(tr.name) >= 2}
-    trait_augs: List[Tuple[float, str, str, str, object]] = []
+    trait_augs: List[Tuple[int, int, str, str, str, object]] = []
     seen_ta: Set[str] = set()
     for a in ds.augments.values():
         desc = a.description or ""
@@ -816,37 +819,38 @@ def build_live_sleeper_spotlights(
         base = a.name.rstrip("+").strip()
         if base in seen_ta:
             continue
-        st = live_stats.augments_by_name.get(a.name) or live_stats.augments_by_name.get(base)
-        if not st or st.samples < 150 or st.tier not in ("SS", "S"):
+        st = _lookup_live_aug(a, live_stats)
+        if not st or st.tier not in ("SS", "S"):
             continue
         matched_tr = next((tn for tn in all_trait_names if f"【{tn}】" in desc or tn in a.name), "")
         if not matched_tr:
             continue
         seen_ta.add(base)
-        trait_augs.append((st.avg_placement, matched_tr, a.name, desc, st))
-    trait_augs.sort(key=lambda x: x[0])
-    for avg_p, tname, aname, desc, st in trait_augs[:1]:
+        trait_augs.append((_t_ord.get(st.tier, 4), int(getattr(st, "rank_in_tier", 999)), matched_tr, a.name, desc, st))
+    trait_augs.sort(key=lambda x: (x[0], x[1]))
+    for _, _, tname, aname, desc, st in trait_augs[:1]:
+        stg_s = f" · {st.stage_summary}" if st.stage_summary else ""
         out.append({
-            "tag": f"{st.tier} 羁绊专属",
+            "tag": f"{st.tier} 端游羁绊专属",
             "title": f"{tname}专属海克斯 ·「{aname}」",
-            "stats": f"实时均排 {st.avg_placement:.2f} · 前四 {st.top4_rate:.1f}% · 吃鸡 {st.win_rate:.1f}%（{st.samples:,}场）",
-            "precondition": f"刷到「{aname}」直接考虑转【{tname}】体系，当前版本实测最强羁绊专属海克斯之一。",
+            "stats": f"PC端游 TFTAcademy 评级：{st.tier}{stg_s}",
+            "precondition": f"刷到「{aname}」直接考虑转【{tname}】体系，当前端游 S 级最强羁绊专属之一。",
             "guide": desc.replace("\n", " ")[:120],
             "search_comp": tname,
         })
 
-    # 5. Live Hero-Augment Trap Audit: surface ALL D/C-tier hero augs dynamically so players never get baited!
+    # 5. PC Hero-Augment Quick Summary (strictly PC TFTAcademy tiers, zero JCC contamination!)
     weak_notes = []
-    for avg_p, hero_nm, aug_nm, st in sorted(hero_hits, key=lambda x: -x[0]):
-        if avg_p >= 4.55:
-            weak_notes.append(f"{hero_nm}「{aug_nm}」均排{avg_p:.2f}/前四{st.top4_rate:.0f}%({st.tier})")
+    for _, _, hero_nm, aug_nm, st in hero_hits:
+        if st.tier in ("C", "D"):
+            weak_notes.append(f"{hero_nm}「{aug_nm}」({st.tier})")
     if weak_notes:
         out.append({
-            "tag": "⚠️ 冷门专属避坑监控",
-            "title": f"当前 {len(weak_notes)} 个英雄专属实测偏弱（实时自动校准）",
+            "tag": "⚠️ 端游专属避坑监控",
+            "title": f"当前 {len(weak_notes)} 个英雄专属端游评级偏低",
             "stats": " · ".join(weak_notes[:4]),
-            "precondition": "以上专属强化当前高分段均值全在 4.6~6.3（D/C 级），严禁裸拿！若后续热补丁加强，每小时实时同步会自动把它们升到顶部「SS/S 英雄专属」。",
-            "guide": "完整清单见下方「冷门/专属」列表（已按实时大师+数据自动标级：凯南 SS 3.21 居首，伊莉丝/奥拉夫/鳄鱼/安妮/莉莉娅均已降级标红）。",
+            "precondition": "以上英雄专属当前 PC 端游评级为 C/D，非极度天胡慎拿！",
+            "guide": "完整 PC 端游分阶段海克斯评级请直接切换上方「海克斯评级大榜」按 2-1 / 3-2 / 4-2 查阅。",
             "search_comp": "凯南强化专属",
         })
 

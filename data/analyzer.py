@@ -138,6 +138,8 @@ class S19RatingEngine:
         self.ds = ds
         self.all_comps = list(all_comps)
         self.live_stats: LiveMetaStats = live_stats or LiveMetaStats()
+        if self.ds and self.live_stats:
+            self.live_stats.bind_dataset(self.ds)
         self._aug_recomm_counts: Counter = Counter()
         self._aug_replace_counts: Counter = Counter()
         self._aug_to_comps: Dict[str, List[TeamComp]] = {}
@@ -327,23 +329,37 @@ class S19RatingEngine:
                 if hits:
                     fit_note = f"🔥 精准契合当前阵容【{'/'.join(hits[:2])}】"
                     fit_bonus = 12.0
-                    if live is None or live.avg_placement <= 4.35:
+                    if (
+                        live is None
+                        or (live.avg_placement is not None and live.avg_placement <= 4.35)
+                        or (live.avg_placement is None and live.tier in ("SS", "S", "A"))
+                    ):
                         is_comp_bis = True
 
-        if live is not None and live.samples >= 15:
+        if live is not None and live.tier:
             tier = live.tier
-            # Lower avg_placement = higher score (e.g., 3.5 -> ~92, 4.2 -> ~68, 4.8 -> ~47)
-            tier_base = {"SS": 92.0, "S": 82.0, "A": 70.0, "B": 58.0, "C": 46.0, "D": 35.0}.get(tier, 55.0)
-            perf_adj = (4.50 - live.avg_placement) * 18.0
-            score = tier_base + perf_adj * 0.45 + fit_bonus
-            avg_p = live.avg_placement
-            top4 = live.top4_rate
-            win = live.win_rate
-            samples = live.samples
+            if live.avg_placement is not None and live.samples >= 15:
+                tier_base = {"SS": 92.0, "S": 82.0, "A": 70.0, "B": 58.0, "C": 46.0, "D": 35.0}.get(tier, 55.0)
+                perf_adj = (4.50 - live.avg_placement) * 18.0
+                score = tier_base + perf_adj * 0.45 + fit_bonus
+                avg_p = live.avg_placement
+                top4 = live.top4_rate
+                win = live.win_rate
+                samples = live.samples
+                data_src = live.source or "PC端游数据"
+            else:
+                # 100% Pure PC TFTAcademy World-Champion Tier List (Dishsoap & Frodan, per-stage 2-1/3-2/4-2)
+                tier_base = {"SS": 92.0, "S": 84.0, "A": 72.0, "B": 58.0, "C": 44.0, "D": 32.0}.get(tier, 56.0)
+                rank_bonus = max(0.0, 5.0 - min(40, int(getattr(live, "rank_in_tier", 999))) * 0.12)
+                score = tier_base + rank_bonus + fit_bonus
+                avg_p = None
+                top4 = None
+                win = None
+                samples = 0
+                data_src = live.source or "TFTAcademy 端游评级"
             stage_s = live.stage_summary
-            data_src = "实时大数据"
         else:
-            # Cap unrated fallback score below live-data SS/S outliers so real data always leads
+            # Cap unrated fallback score cleanly when an augment is absent from PC tierlist
             score = 46.0 + min(18.0, rec * 8.0 + rep * 3.5) + fit_bonus * 0.6
             if aug.tier == 3:
                 score += 3.0
@@ -367,27 +383,33 @@ class S19RatingEngine:
             win = None
             samples = 0
             stage_s = ""
-            data_src = "官方推荐估算"
+            data_src = "端游规则估算"
 
-        # Selection-bias / survivorship-bias calibration for delayed or high-HP conditional augments!
-        # E.g. 金蛋 (4-2, 11-turn delay, 0 immediate combat power): weak/low-HP players reroll it away,
-        # inflating raw avg_placement to ~3.3-3.6 — cap blind tier & surface an unmistakable warning!
+        # Tactical condition warnings for delayed / comp-locked / stall-dependent augments!
+        # PC TFTAcademy already gives honest tiers (金蛋 C / 高塔 B / 冲进舞池 B / Drop A / 男爵幻域 A),
+        # and these warnings make the exact pick condition unmistakable during fast in-game choices.
         _tier_ord_bias = {"SS": 0, "S": 1, "A": 2, "B": 3, "C": 4, "D": 5}
-        _bias_rules = {
-            "金蛋": ("A", 18.0, "⚠️【幸存者偏差·看血量】4-2 强延时 0 战力，仅 70+ 血稳锁血顺风局强；残血盲拿易未孵化速八！"),
-            "武者之心，灭而后生": ("A", 14.0, "⚠️【选择偏差·看血量】需连输 3 场才收满 5 费+散件，仅高血量(60+血)敢吃连败时强，残血慎拿！"),
-            "后期专家": ("B", 14.0, "⚠️【延时经济·幸存者偏差】到 9 级才给 27 金，前面全程白板！仅高血连胜稳上 9 局可拿。"),
-            "不侦察，不变阵": ("A", 12.0, "⚠️【锁棋盘·选择偏差】上场后不可下场/出售，仅 2-1 已天胡成套赌阵骨架时强，杂牌局慎拿！"),
-            "棱彩巡演：离子火花": ("A", 10.0, "⚠️【高门槛任务·选择偏差】需稳开 7 离子撑满 10 回合收签名，没提前来牌或低血量慎拿！"),
-            "离子火花棱彩巡回+": ("A", 10.0, "⚠️【高门槛任务·选择偏差】需稳开 7 离子撑满 10 回合收签名，没提前来牌或低血量慎拿！"),
-            "棱彩巡演：五杀乐队": ("B", 8.0, "⚠️【高门槛任务·选择偏差】需稳开 7 五杀并冲 10 级完成任务，无五杀转或低血量慎拿！"),
+        _condition_rules = {
+            "金蛋": ("C", 12.0, "⚠️【4-2强延时0战力】仅 70+ 血稳锁血顺风局敢拿，残血极易未孵化速八！"),
+            "武者之心，灭而后生": ("A", 8.0, "⚠️【需连输3场·看血量】连输 3 场才收满 5 费+散件，仅高血量(60+血)敢吃连败时拿！"),
+            "后期专家": ("B", 8.0, "⚠️【延时经济】9 级才给 27 金，前面全程白板！仅高血连胜稳上 9 局可拿。"),
+            "不侦察，不变阵": ("A", 6.0, "⚠️【锁棋盘】上场后不可出售/下场，仅 2-1 已天胡成套赌阵骨架时强！"),
+            "冲进舞池": ("B", 8.0, "⚠️【限 6护卫/舞者等前排主C】仅前 2 排吃双攻加成，后排C吃不到（19.2 还将由 3%→2.5%/秒）！"),
+            "高塔": ("B", 4.0, "💡【端游过渡前排】白银假人+4秒5%真伤，端游后期快节奏易秒融，非缺前排不建议高优拿。"),
+            "Drop": ("A", 2.0, "⚠️【12秒延迟爆发·吃前排】需硬前排拖满 12 秒才吃满回血+真伤，脆皮速攻阵慎拿！"),
+            "Drop II": ("A", 2.0, "⚠️【12秒延迟爆发·吃前排】需硬前排拖满 12 秒才吃满回血+真伤，脆皮速攻阵慎拿！"),
+            "男爵幻域": ("A", 2.0, "⚠️【8秒持久战·配硬前排】送1件随机坦装，8秒后每秒全队+4%双攻；配6护卫/爵士95/牛头阿萝拉/古典乐强！"),
+            "飞升": ("A", 2.0, "⚠️【12秒持久战】前排能拖过 12 秒才吃满增伤，脆皮爆发阵慎拿！"),
+            "棱彩巡演：离子火花": ("A", 6.0, "⚠️【高门槛任务】需稳开 7 离子撑满 10 回合收签名，没提前来牌或低血量慎拿！"),
+            "离子火花棱彩巡回+": ("A", 6.0, "⚠️【高门槛任务】需稳开 7 离子撑满 10 回合收签名，没提前来牌或低血量慎拿！"),
+            "棱彩巡演：五杀乐队": ("B", 6.0, "⚠️【高门槛任务】需稳开 7 五杀并冲 10 级完成任务，无五杀转或低血量慎拿！"),
         }
-        bias_hit = _bias_rules.get(aug.name) or _bias_rules.get(aug.name.rstrip("+").strip())
+        bias_hit = _condition_rules.get(aug.name) or _condition_rules.get(aug.name.rstrip("+").strip())
         if bias_hit:
             cap_tier, pen_score, warn_msg = bias_hit
             if _tier_ord_bias.get(tier, 3) < _tier_ord_bias[cap_tier]:
                 tier = cap_tier
-            score = max(48.0, score - pen_score)
+            score = max(36.0, score - pen_score)
             fit_note = f"{warn_msg} | {fit_note}" if fit_note else warn_msg
 
         desc_short = aug.description.replace("\n", " ")
@@ -440,14 +462,15 @@ class S19RatingEngine:
         samples = 0
         data_src = "版本强度评估"
 
-        # 1. Check real-time live stats for this Artifact / Radiant / Emblem!
-        live = self.live_stats.items_by_name.get(eq.name)
+        # 1. Check 100% pure PC MetaTFT Master+ live stats for this Artifact / Radiant / Emblem!
+        live = (
+            self.live_stats.items_by_api.get(eq.api_name)
+            or self.live_stats.items_by_name.get(eq.name)
+        )
         if live is None and is_radiant:
-            # Handle minor prefix variation ("光明版X" vs "光明X")
             alt = eq.name.replace("光明版", "光明") if "光明版" in eq.name else eq.name.replace("光明", "光明版", 1)
             live = self.live_stats.items_by_name.get(alt)
         if live is None and is_emblem:
-            # Handle minor CN shortening ("音乐制作人纹章" -> "制作人纹章")
             alt_em = eq.name.replace("音乐", "")
             live = self.live_stats.items_by_name.get(alt_em)
 
@@ -510,27 +533,34 @@ class S19RatingEngine:
             scored_champs.sort(key=lambda x: x[0], reverse=True)
             best_holders = [ch for _, ch in scored_champs[:6]]
 
-        # Override tier, score, and top holders with REAL live Master+ Bayesian-adjusted data when available!
+        # Override tier, score, and top holders with REAL PC Master+ Bayesian-adjusted MetaTFT data!
         if live is not None and live.samples >= 15:
             tier = live.tier
             avg_p = live.avg_placement
             top4 = live.top4_rate
             win = live.win_rate
             samples = live.samples
-            data_src = "实时大数据"
+            data_src = "PC大师+实时数据"
             tier_base = {"SS": 92.0, "S": 80.0, "A": 68.0, "B": 56.0, "C": 44.0}.get(tier, 60.0)
             score = tier_base + (4.45 - live.bayes_avg) * 16.0
-            if not is_emblem and not is_radiant and live.pick_rate < 0.50:
-                note = f"【小众特化·出场仅{live.pick_rate:.2f}%，仅特定前排/体系适用】" + note
+            if not is_emblem and not is_radiant and live.samples < 300:
+                note = f"【小众特化·PC大师+仅{live.samples}场，仅特定前排/体系适用】" + note
 
             live_champs: List[Champion] = []
             seen_apis: Set[str] = set()
             for hu in live.top_units:
-                ch = self._find_champion_by_cn(hu.unit_name)
+                ch = (
+                    self.ds.champions.get(hu.unit_api)
+                    if getattr(hu, "unit_api", "")
+                    else None
+                ) or self._find_champion_by_cn(hu.unit_name)
                 if ch and ch.api_name not in seen_apis:
                     live_champs.append(ch)
                     seen_apis.add(ch.api_name)
-                    holder_stats[ch.api_name] = f"带此装均排 {hu.avg_placement:.2f} · 前四 {hu.top4_rate:.0f}%（{hu.samples}场）"
+                    if hu.top4_rate and hu.top4_rate > 0:
+                        holder_stats[ch.api_name] = f"带此装均排 {hu.avg_placement:.2f} · 前四 {hu.top4_rate:.0f}%（{hu.samples:,}场 PC）"
+                    else:
+                        holder_stats[ch.api_name] = f"PC实测持装均排 {hu.avg_placement:.2f}（{hu.samples:,}场）"
             # Pad with fallback holders if fewer than 5 live units
             for ch in best_holders:
                 if ch.api_name not in seen_apis:
