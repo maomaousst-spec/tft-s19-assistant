@@ -953,8 +953,10 @@ def classify_comp_bucket(comp) -> str:
     # Unplayed comps without live 40k stats belong in niche, never hot!
     if comp.avg_rank is None:
         return "niche"
-    # Keep 热门榜 strictly focused on verified SS/S/A playable climbing comps (avg <= 4.55)
-    if comp.avg_rank > 4.55 or comp.tier in ("B", "C", "D"):
+    # Keep 热门榜 strictly focused on verified SS/S/A playable climbing comps (avg <= 4.55,
+    # or <= 4.62 for high-pick >=5% mainstream staples like 编舞师阿狸 so 8% pick staples don't hide in Niche)
+    max_hot_avg = 4.62 if (comp.pick_rate is not None and comp.pick_rate >= 5.0) else 4.55
+    if comp.avg_rank > max_hot_avg or comp.tier in ("B", "C", "D"):
         return "niche"
     # Low-pick (<1.5%) ultra-rare / survivorship-bias comps (e.g. Lv10 Sona at 0.8% pick) belong in niche, never top of Hot!
     if comp.pick_rate is not None and comp.pick_rate < 1.5:

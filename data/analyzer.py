@@ -948,6 +948,8 @@ class S19RatingEngine:
                         counted_aug_names.add(aug_nm.rstrip("+").strip())
                         if is_emblem_gated and ((tn == "五杀乐队" and "[需五杀转]" in cname) or (tn == "K/DA" and "[KDA转上限]" in cname)):
                             sig_unlocked = True
+                            score += 28.0 * w
+                            reasons.append(f"🔥转职解锁上限:{aug_nm}")
                         break
 
                 # 1c. Exact recommended-augment bonus (never double-count augments already scored by 1a/1b!)
@@ -1031,8 +1033,8 @@ class S19RatingEngine:
                 if hit_c:
                     reasons.append("来牌:" + "/".join(hit_c[:3]))
 
-            # 4. Special item (Artifact / Radiant) holder match from Anvil / screen
-            if item_holder_apis:
+            # 4. Special item (Artifact / Radiant / Emblem Anvil) holder & gated-comp unlock match
+            if item_holder_apis or detected_item_names:
                 hit_it = []
                 for m in comp.members:
                     if m.champion_api in item_holder_apis and (m.is_carry or m.items):
@@ -1040,8 +1042,21 @@ class S19RatingEngine:
                         hit_it.append(f"{self.ds.champions[m.champion_api].display_name}配{item_holder_apis[m.champion_api][0]}")
                 if hit_it:
                     reasons.append("装备:" + hit_it[0])
-                    if is_artifact_gated and any(k in detected_item_names for k in ("飞升护符", "探索者的护臂", "光明版大天使之杖")):
+                if is_artifact_gated and "狗头" in cname:
+                    dog_arts = [k for k in ("探索者的护臂", "飞升护符", "光明版大天使之杖") if k in detected_item_names]
+                    if dog_arts:
                         sig_unlocked = True
+                        score += 36.0
+                        reasons.append(f"🛡️神器解锁战神狗头:{dog_arts[0]}")
+                if is_emblem_gated:
+                    if "[需五杀转]" in cname and any("五杀" in x and "纹章" in x for x in detected_item_names):
+                        sig_unlocked = True
+                        score += 38.0
+                        reasons.append("🔥纹章解锁7五杀铁男")
+                    elif "[KDA转上限]" in cname and any("K/DA" in x and "纹章" in x for x in detected_item_names):
+                        sig_unlocked = True
+                        score += 38.0
+                        reasons.append("🔥纹章解锁15星K/DA")
 
             if reasons:
                 if comp.source == "表格导入":
