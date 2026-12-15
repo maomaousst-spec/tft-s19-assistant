@@ -581,12 +581,29 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
         win = float(row.get("top1Rate") or 0.0) * 100.0
         pick_pct = round(count / total_meta_boards * 100.0, 1)
         raw_tier = str(row.get("tier") or "T2")
+        raw_units = row.get("units") or []
+        seven_cost_survivors = {"洛", "娑娜", "纳什男爵"}
+        has_7cost_anchor = any(
+            str(u.get("name") or "").strip() in seven_cost_survivors and float(u.get("freq") or 0.0) >= 0.70
+            for u in raw_units
+        )
+        is_survivor_subcluster = (pick_pct < 1.0 and (has_7cost_anchor or top4 >= 65.0)) or (
+            has_7cost_anchor and pick_pct < 1.5
+        )
+        # Drop ultra-tiny (<0.5% pick & <1000 games) 7-cost survivorship micro-clusters (e.g. 663-game
+        # 洛 89.8% top4 sub-slice of 安可猫咪金克丝) — they are pure late-game survivorship mirages!
+        if is_survivor_subcluster and (pick_pct < 0.5 or count < 1000):
+            continue
         # Composite meta tier balancing real winrate/avg AND pick-rate mainstream reliability!
         if raw_tier == "Trap" or avg_rank >= 4.90:
             tier = "D"
+        elif is_survivor_subcluster:
+            # Ultra-rare 7-cost survivorship sub-clusters (e.g. 0.2% 洛 89.8% top4 or 0.8% 娑娜 63% top4)
+            # are end-state highroll snapshots, NOT real game-start winrates — cap tier & keep in Niche!
+            tier = "A" if count >= 1500 else "B"
         elif (avg_rank <= 4.32 and pick_pct >= 5.0) or (avg_rank <= 4.43 and pick_pct >= 7.5):
             tier = "SS"
-        elif (avg_rank <= 4.45 and pick_pct >= 3.0) or (avg_rank <= 4.25 and pick_pct >= 2.0) or (avg_rank <= 3.65 and count >= 1500):
+        elif (avg_rank <= 4.45 and pick_pct >= 3.0) or (avg_rank <= 4.25 and pick_pct >= 2.0):
             tier = "S"
         elif avg_rank <= 4.58 and pick_pct >= 1.5:
             tier = "A"
@@ -596,7 +613,6 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
             tier = "C"
 
         # Resolve units & trim low-frequency (<0.42) 10th-slot aggregate bloat (e.g. 8th 离子火花 拉克丝 0.35 on 7-Spark!)
-        raw_units = row.get("units") or []
         unit_apis: List[Tuple[str, Dict[str, Any]]] = []
         seen_u = set()
         for u in raw_units:
@@ -717,7 +733,13 @@ def build_40k_meta_comps(live: LiveMetaStats, ds) -> List[Any]:
             pick_rate=pick_pct,
             sample_count=count,
             # Composite meta score: prioritize real avg_rank + win rate while keeping mainstream pick-rate weight
-            sort_score=(4.70 - avg_rank) * 28.0 + (win - 12.0) * 0.25 + min(10.0, pick_pct * 1.15),
+            # Cap score for <1.0% 7-cost survivorship sub-clusters so they never outrank mainstream comps
+            sort_score=(
+                min(12.0, (4.70 - avg_rank) * 4.0)
+                if is_survivor_subcluster
+                else (4.70 - avg_rank) * 28.0 + (win - 12.0) * 0.25 + min(10.0, pick_pct * 1.15)
+            ),
+            is_niche_override=is_survivor_subcluster,
         )
         from data.comp_guides import enrich_comp_guidance
         enrich_comp_guidance(comp_obj, ds, live)
@@ -920,6 +942,10 @@ def classify_comp_bucket(comp) -> str:
         return "niche"
     if "强化专属" in (comp.name or ""):
         return "niche"
+    # Ultra-rare (<1.0%) survivorship-bias sub-clusters from live stats (e.g. 0.2% 7-cost 洛 at 89.8% top4)
+    # MUST stay in niche even if a generic override set is_hot_override!
+    if comp.source == "胜率大盘" and comp.pick_rate is not None and comp.pick_rate < 1.0:
+        return "niche"
     if getattr(comp, "is_hot_override", False):
         return "hot"
     if comp.source in ("表格导入", "每日速报"):
@@ -958,11 +984,21 @@ def _apply_daily_hotfix_meta(canonical: List[Any], ds, live_stats: Optional[Live
 
     # 1. Apply daily meta_overrides (tier calibration, sort bonus, BIS item overrides, niche demotion)
     overrides = hf.get("meta_overrides") or []
+    _survivor_7costs = {"洛", "娑娜", "纳什男爵"}
     for comp in canonical:
         unames = {ds.champions[m.champion_api].display_name for m in comp.members if m.champion_api in ds.champions}
+        is_rare_7cost_row = (
+            comp.pick_rate is not None
+            and comp.pick_rate < 1.0
+            and bool(unames & _survivor_7costs)
+        )
         for ov in overrides:
             req = ov.get("units") or []
             if not req or not all(u in unames for u in req):
+                continue
+            # Never let a mainstream override (e.g. ["金克丝", "悠米"]) hijack an ultra-rare (<1%)
+            # 7-cost survivorship sub-cluster unless the override explicitly names that 7-cost unit!
+            if is_rare_7cost_row and not (set(req) & _survivor_7costs):
                 continue
             excl = ov.get("exclude_units") or []
             if any(eu in unames for eu in excl):
@@ -976,8 +1012,29 @@ def _apply_daily_hotfix_meta(canonical: List[Any], ds, live_stats: Optional[Live
                 comp.sort_score = float(comp.sort_score or 0.0) + float(ov["sort_bonus"])
             if ov.get("demote_to_niche"):
                 comp.is_niche_override = True
-            if ov.get("promote_to_hot"):
+            if ov.get("promote_to_hot") and not is_rare_7cost_row:
                 comp.is_hot_override = True
+            rep_units = ov.get("replace_units") or {}
+            if isinstance(rep_units, dict) and rep_units:
+                existing_apis = {m.champion_api for m in comp.members}
+                changed_u = False
+                for m in comp.members:
+                    ch = ds.champions.get(m.champion_api)
+                    if not ch or ch.display_name not in rep_units:
+                        continue
+                    dst_nm = str(rep_units[ch.display_name] or "").strip()
+                    dst_api = champ_by_cn.get(dst_nm)
+                    if dst_api and dst_api not in existing_apis:
+                        existing_apis.discard(m.champion_api)
+                        m.champion_api = dst_api
+                        m.items = []
+                        m.locked_items = []
+                        m.backup_items = []
+                        existing_apis.add(dst_api)
+                        changed_u = True
+                if changed_u:
+                    comp.members = sort_comp_members(comp.members, ds)
+                    _assign_auto_board_positions(comp.members, ds)
             item_ov = ov.get("item_overrides") or {}
             if isinstance(item_ov, dict) and item_ov:
                 for m in comp.members:
@@ -1005,10 +1062,17 @@ def _apply_daily_hotfix_meta(canonical: List[Any], ds, live_stats: Optional[Live
             break
 
     # 2. Build daily_injected_comps (brand-new 48h hotfix comps not yet split out in 40k sliding stats!)
+    canon_unit_sets = [
+        {ds.champions[m.champion_api].display_name for m in c.members if m.champion_api in ds.champions}
+        for c in canonical
+    ]
     injected: List[TeamComp] = []
     for idx, raw_c in enumerate(hf.get("daily_injected_comps") or []):
         name = str(raw_c.get("name") or "").strip()
         if not name:
+            continue
+        skip_req = raw_c.get("skip_if_present_units") or []
+        if skip_req and any(all(u in us for u in skip_req) for us in canon_unit_sets):
             continue
         members: List[CompMember] = []
         seen_u = set()
