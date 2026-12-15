@@ -892,7 +892,8 @@ class TopLeftHubWindow(QWidget):
                         haystack_parts.append(f"{ch.cost}费")
                         haystack_parts.append(f"{ch.cost}cost")
                 haystack = " ".join(haystack_parts)
-                if not all(kw in haystack for kw in keywords):
+                from data.comp_guides import matches_comp_keywords
+                if not matches_comp_keywords(haystack, keywords):
                     continue
             out.append(c)
         if not keywords and not self._fav_only and self._source_filter == "冷门/专属":

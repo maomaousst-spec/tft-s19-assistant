@@ -642,7 +642,8 @@ class TierBoardDialog(QWidget):
                         hay_parts.append(ch.en_name.lower())
                         hay_parts.extend(tr.lower() for tr in ch.all_traits)
                 hay = " ".join(hay_parts)
-                if not all(kw in hay for kw in kws):
+                from data.comp_guides import matches_comp_keywords
+                if not matches_comp_keywords(hay, kws):
                     continue
             shown += 1
             self.comp_list_lay.addWidget(self._make_comp_card(shown, comp))

@@ -703,6 +703,7 @@ def build_live_sleeper_spotlights(
     if not live_stats or not live_stats.is_populated:
         return out or list(SLEEPER_SPOTLIGHTS)
 
+
     import re as _re
 
     # 1. Top Live Hero-Exclusive Augments (auto-adapts whenever a hotfix buffs/nerfs a hero augment!)
@@ -850,4 +851,71 @@ def build_live_sleeper_spotlights(
         })
 
     return out or list(SLEEPER_SPOTLIGHTS)
+
+
+# Common Chinese TFT S19 nicknames -> official champion names so searching "猫咪" / "牛头" / "龙女" always matches!
+CHAMPION_NICKNAME_ALIASES: Dict[str, str] = {
+    "猫咪": "悠米",
+    "猫": "悠米",
+    "龙女": "希瓦娜",
+    "牛头": "阿利斯塔",
+    "牛": "阿利斯塔",
+    "狗头": "内瑟斯",
+    "武器": "贾克斯",
+    "琴女": "娑娜",
+    "寡妇": "伊芙琳",
+    "男枪": "格雷福斯",
+    "吸血鬼": "弗拉基米尔",
+    "兔兔": "阿萝拉",
+    "兔子": "阿萝拉",
+    "vn": "薇恩",
+    "ez": "伊泽瑞尔",
+    "炸弹人": "吉格斯",
+    "炸弹": "吉格斯",
+    "铁男": "莫德凯撒",
+    "芬妮": "萨勒芬妮",
+    "天使": "凯尔",
+    "酒桶": "古拉加斯",
+    "卡牌": "崔斯特",
+    "死歌": "卡尔萨斯",
+    "盲僧": "李青",
+    "猴子": "孙悟空",
+    "女枪": "厄运小姐",
+    "小炮": "崔丝塔娜",
+    "狐狸": "阿狸",
+    "寒冰": "艾希",
+    "露露": "璐璐",
+    "木木": "阿木木",
+    "大龙": "纳什男爵",
+    "男爵": "纳什男爵",
+    "蜘蛛": "伊莉丝",
+    "俄洛伊": "俄洛伊",
+    "章鱼妈": "俄洛伊",
+}
+
+
+def matches_comp_keywords(haystack: str, raw_keywords: List[str]) -> bool:
+    """Match search keywords against a lowercased comp haystack with CN champion nickname fallback."""
+    if not raw_keywords:
+        return True
+    for kw in raw_keywords:
+        if kw in haystack:
+            continue
+        # Try exact alias lookup first, then substring nickname replacement (e.g. "猫咪金克丝" -> "悠米" & "金克丝")
+        mapped = CHAMPION_NICKNAME_ALIASES.get(kw)
+        if mapped and mapped.lower() in haystack:
+            continue
+        replaced = kw
+        hit_any_alias = False
+        for nick, official in CHAMPION_NICKNAME_ALIASES.items():
+            if len(nick) >= 2 and nick in replaced:
+                replaced = replaced.replace(nick, f" {official.lower()} ")
+                hit_any_alias = True
+        if hit_any_alias:
+            parts = [p for p in replaced.split() if p]
+            if parts and all(p in haystack for p in parts):
+                continue
+        return False
+    return True
+
 
