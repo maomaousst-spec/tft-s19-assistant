@@ -30,7 +30,7 @@ HOTFIX_GUIDES_URLS = (
     "https://raw.githubusercontent.com/maomaousst-spec/tft-s19-assistant/main/meta_live_guides.json",
 )
 
-PC_CACHE_SCHEMA_VERSION = 2
+PC_CACHE_SCHEMA_VERSION = 3
 
 
 @dataclass
@@ -55,6 +55,7 @@ class LiveItemHolderStat:
     avg_placement: float
     top4_rate: float = 0.0      # 0..100 (0 when source only reports count + avg_placement)
     unit_api: str = ""
+    delta: Optional[float] = None  # True Item Delta = unit_with_item_avg - unit_base_avg (negative = strong synergy!)
 
 
 @dataclass
@@ -483,6 +484,7 @@ class LiveMetaStatsFetcher:
                     samples=int(h.get("samples") or 0),
                     avg_placement=float(h.get("avg_placement") or 4.5),
                     top4_rate=float(h.get("top4_rate") or 0.0),
+                    delta=(float(h["delta"]) if h.get("delta") is not None else None),
                 )
                 for h in (v.get("top_units") or [])
             ]

@@ -938,18 +938,21 @@ class BottomLeftWindow(_DraggableOverlayBase):
                     continue
                 for hu in st.top_units:
                     if hu.unit_name == ch.display_name:
-                        # Guard against noisy low-sample or weak-placement outliers
+                        # Guard against noisy low-sample, weak-placement, or negative-synergy (delta > -0.10) outliers!
                         if hu.samples < 40 or hu.avg_placement > 4.40:
                             break
+                        if hu.delta is not None and hu.delta > -0.10:
+                            break
+                        d_txt = f" · Δ{hu.delta:+.2f}" if hu.delta is not None else ""
                         hu_en = (
-                            f"{ch.label()} Top4 {hu.top4_rate:.0f}% · Avg {hu.avg_placement:.2f} ({hu.samples:,} games)"
+                            f"{ch.label()} Top4 {hu.top4_rate:.0f}% · Avg {hu.avg_placement:.2f}{d_txt} ({hu.samples:,} games)"
                             if hu.top4_rate > 0 else
-                            f"{ch.label()} PC Avg {hu.avg_placement:.2f} ({hu.samples:,} games)"
+                            f"{ch.label()} PC Avg {hu.avg_placement:.2f}{d_txt} ({hu.samples:,} games)"
                         )
                         hu_zh = (
-                            f"{ch.display_name}佩戴：前四 {hu.top4_rate:.0f}% · 均排 {hu.avg_placement:.2f}（{hu.samples:,}场 PC）"
+                            f"{ch.display_name}佩戴：前四 {hu.top4_rate:.0f}% · 均排 {hu.avg_placement:.2f}{d_txt}（{hu.samples:,}场 PC）"
                             if hu.top4_rate > 0 else
-                            f"{ch.display_name}佩戴：PC实测均排 {hu.avg_placement:.2f}（{hu.samples:,}场）"
+                            f"{ch.display_name}佩戴：PC实测均排 {hu.avg_placement:.2f}{d_txt}（{hu.samples:,}场）"
                         )
                         tip = (
                             f"[{st.tier} {'Artifact' if st.category == 'artifact' else 'Radiant'}] {eq.label()}\n"

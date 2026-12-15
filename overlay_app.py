@@ -65,7 +65,7 @@ GAME_CANDIDATES = (
     ("RiotWindowClass", "League of Legends (TM) Client"),  # Classic LoL / TFT client
 )
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.4"
 GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/maomaousst-spec/tft-s19-assistant/releases/latest"
 
 
@@ -220,6 +220,7 @@ class TFTAssistantController(QObject):
         self._scanning = False
         self._auto_scanning = False
         self._last_strip_thumb: Optional[np.ndarray] = None
+        self._last_choice_ocr_ts: float = 0.0
         self._current_scale = 1.0
 
         self.ds: Optional[SeasonDataset] = None
@@ -425,12 +426,24 @@ class TFTAssistantController(QObject):
             self.current_comp = self.all_comps[0]
 
         self._refresh_all_views()
+        # Keep any already-open TierBoardDialog / MetaTierDialog seamlessly synced on background hotfix!
+        if self._tier_dlg is not None and self._tier_dlg.isVisible() and self.rating_engine:
+            self._tier_dlg.ds = self.ds
+            self._tier_dlg.engine = self.rating_engine
+            self._tier_dlg.current_comp = self.current_comp
+            self._tier_dlg._rebuild()
+        if self._tier_board_dlg is not None and self._tier_board_dlg.isVisible() and self.ds:
+            self._tier_board_dlg.ds = self.ds
+            self._tier_board_dlg.live_stats = self.live_stats
+            self._tier_board_dlg.all_comps = list(self.all_comps)
+            self._tier_board_dlg._rebuild_comp_board()
+            self._tier_board_dlg._rebuild_aug_board()
         ts_str = live.pc_updated_at or live.updated_at or ""
         rec_k = f"{live.record_count / 10000:.1f}万" if live.record_count >= 10000 else str(live.record_count)
         msg = (
-            f"🔄 Live S19 meta synced ({ts_str})"
+            f"🔄 Live PC S19 meta synced ({ts_str})"
             if is_en()
-            else f"🔄 已自动同步最新实时数据（{ts_str} · {rec_k}条大师+记录）"
+            else f"🔄 已自动同步最新 PC 端游数据（{ts_str} · {rec_k}场大师+）"
         )
         self.toast.show_message(msg, self._anchor_rect, 2800)
 
@@ -970,6 +983,10 @@ class TFTAssistantController(QObject):
         self._mask_self_overlays(arr, game_rect, dpr)
 
         # Ultra-fast <1ms frame-diff gate over Augment + Anvil bands: skip OCR completely if static!
+        # When badges are already showing on a static Augment screen, throttle re-check to every 2.5s (saves CPU),
+        # while still reacting within 500ms the instant the user clicks/rerolls (diff >= 1.0)!
+        import time as _time
+        now_ts = _time.monotonic()
         step_y = max(1, qh // 32)
         step_x = max(1, qw // 48)
         thumb = arr[int(qh * 0.30)::step_y, int(qw * 0.12):int(qw * 0.88):step_x, :].mean(axis=2)
@@ -977,7 +994,10 @@ class TFTAssistantController(QObject):
             diff = float(np.abs(thumb - self._last_strip_thumb).mean())
             if diff < 1.8 and not self.choice_badges.is_showing:
                 return
+            if diff < 0.9 and self.choice_badges.is_showing and (now_ts - self._last_choice_ocr_ts) < 2.5:
+                return
         self._last_strip_thumb = thumb
+        self._last_choice_ocr_ts = now_ts
 
         self._auto_scanning = True
         ds = self.ds

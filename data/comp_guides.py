@@ -492,8 +492,10 @@ def enrich_comp_augments(comp: TeamComp, ds: SeasonDataset, live_stats=None) -> 
         if bracket_traits and not (bracket_traits & comp_active_traits):
             continue
         st = _lookup_live_aug(a, live_stats)
-        # Skip PC C/D-tier weak augments so comp recommendations stay strictly S/A/B PC-verified!
+        # Skip PC C/D-tier weak augments, AND skip PC B-tier generic trait emblems (prefer S/A augments!)
         if st and st.tier in ("C", "D"):
+            continue
+        if st and st.tier == "B" and bracket_traits and not is_hero_aug_comp and "[需" not in comp.name:
             continue
         # Do not let unverified (no-PC-rating) generic emblems crowd out proven PC S/A augments
         if st is None and bracket_traits and any(k in a.name for k in ("之环", "之冕", "之魂", "棱彩巡演")):

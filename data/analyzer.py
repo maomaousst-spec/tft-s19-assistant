@@ -70,6 +70,7 @@ class ScreenAnalysisResult:
     detected_champions: List[Champion] = field(default_factory=list)
     inspected_champion: Optional[Champion] = None  # Right-side inspected unit (e.g. 顶流明星 5-cost Zeri)
     detected_encounter: str = ""                   # Top encounter banner (e.g. 顶流明星)
+    detected_stage: str = ""                       # Top stage indicator ("2-1" | "3-2" | "4-2")
     recommended_comps: List[CompRecommendation] = field(default_factory=list)
     raw_texts: List[str] = field(default_factory=list)
     error: str = ""
@@ -274,6 +275,7 @@ class S19RatingEngine:
         self,
         aug: Augment,
         current_comp: Optional[TeamComp] = None,
+        stage: str = "",
     ) -> AugmentAnalysis:
         cat = self._classify_augment(aug)
         rec = self._aug_recomm_counts.get(aug.api_name, 0) + self._aug_recomm_counts.get(aug.hex_id, 0)
@@ -337,7 +339,9 @@ class S19RatingEngine:
                         is_comp_bis = True
 
         if live is not None and live.tier:
-            tier = live.tier
+            stage_tiers = getattr(live, "stage_tiers", None) or {}
+            use_stage = stage if (stage and stage in stage_tiers) else ""
+            tier = stage_tiers[use_stage] if use_stage else live.tier
             if live.avg_placement is not None and live.samples >= 15:
                 tier_base = {"SS": 92.0, "S": 82.0, "A": 70.0, "B": 58.0, "C": 46.0, "D": 35.0}.get(tier, 55.0)
                 perf_adj = (4.50 - live.avg_placement) * 18.0
@@ -348,7 +352,7 @@ class S19RatingEngine:
                 samples = live.samples
                 data_src = live.source or "PC端游数据"
             else:
-                # 100% Pure PC TFTAcademy World-Champion Tier List (Dishsoap & Frodan, per-stage 2-1/3-2/4-2)
+                # 100% Pure PC TFTAcademy World-Champion Tier List (Dishsoap & Frodan, stage-aware 2-1/3-2/4-2!)
                 tier_base = {"SS": 92.0, "S": 84.0, "A": 72.0, "B": 58.0, "C": 44.0, "D": 32.0}.get(tier, 56.0)
                 rank_bonus = max(0.0, 5.0 - min(40, int(getattr(live, "rank_in_tier", 999))) * 0.12)
                 score = tier_base + rank_bonus + fit_bonus
@@ -357,7 +361,10 @@ class S19RatingEngine:
                 win = None
                 samples = 0
                 data_src = live.source or "TFTAcademy 端游评级"
-            stage_s = live.stage_summary
+            if use_stage:
+                stage_s = f"当前{use_stage}:{tier}" + (f" · ({live.stage_summary})" if live.stage_summary else "")
+            else:
+                stage_s = live.stage_summary
         else:
             # Cap unrated fallback score cleanly when an augment is absent from PC tierlist
             score = 46.0 + min(18.0, rec * 8.0 + rep * 3.5) + fit_bonus * 0.6
@@ -557,10 +564,11 @@ class S19RatingEngine:
                 if ch and ch.api_name not in seen_apis:
                     live_champs.append(ch)
                     seen_apis.add(ch.api_name)
+                    d_txt = f" · Δ{hu.delta:+.2f}" if getattr(hu, "delta", None) is not None else ""
                     if hu.top4_rate and hu.top4_rate > 0:
-                        holder_stats[ch.api_name] = f"带此装均排 {hu.avg_placement:.2f} · 前四 {hu.top4_rate:.0f}%（{hu.samples:,}场 PC）"
+                        holder_stats[ch.api_name] = f"带此装均排 {hu.avg_placement:.2f}{d_txt} · 前四 {hu.top4_rate:.0f}%（{hu.samples:,}场 PC）"
                     else:
-                        holder_stats[ch.api_name] = f"PC实测持装均排 {hu.avg_placement:.2f}（{hu.samples:,}场）"
+                        holder_stats[ch.api_name] = f"PC实测持装均排 {hu.avg_placement:.2f}{d_txt}（{hu.samples:,}场）"
             # Pad with fallback holders if fewer than 5 live units
             for ch in best_holders:
                 if ch.api_name not in seen_apis:
@@ -681,11 +689,16 @@ class S19RatingEngine:
         best_ad_sig: Tuple[float, str] = (0.0, "")
         best_ap_sig: Tuple[float, str] = (0.0, "")
         best_art_forge_sig: Tuple[float, str] = (0.0, "")
+        best_melee_sig: Tuple[float, str] = (0.0, "")
+        best_stall_sig: Tuple[float, str] = (0.0, "")
+        aug_trait_is_emblem: Dict[str, bool] = {}
 
         reroll_kws = ("刷新", "D牌", "门票", "街区", "复制器", "福袋", "双排", "不侦察", "1费", "2费", "3星", "三星")
         econ_kws = ("经验", "升级", "金币", "利息", "贷款", "人口", "连胜", "金鳞", "金蛋", "赌约", "资本利得", "财宝", "战利品")
         ad_kws = ("大剑", "反曲之弓", "攻速", "攻击力", "物理", "暴击")
         ap_kws = ("大棒", "法杖", "法力", "女神之泪", "法术强度", "技能暴击", "珠光莲花")
+        _melee_only_augs = ("冲进舞池",)
+        _stall_only_augs = ("男爵幻域", "Drop", "Drop II", "飞升", "部分飞升")
 
         for aa in augments:
             w = _aug_quality_weight(aa)
@@ -723,13 +736,14 @@ class S19RatingEngine:
                     if not ist:
                         continue
                     for hu in ist.top_units[:5]:
-                        if hu.samples >= 120 and hu.avg_placement <= 4.25:
-                            ch = self._find_champion_by_cn(hu.unit_name)
+                        if hu.samples >= 120 and hu.avg_placement <= 4.25 and (hu.delta is None or hu.delta <= -0.10):
+                            ch = (self.ds.champions.get(hu.unit_api) if getattr(hu, "unit_api", "") else None) or self._find_champion_by_cn(hu.unit_name)
                             if ch:
                                 granted_art_holders.setdefault(ch.api_name, []).append((art_nm, anm, w, max_art_slots))
 
             # 2) Trait / Emblem augment signals (only non-trap augments!)
             if w >= 0.50:
+                is_emb_aug = any(k in anm for k in ("之冕", "之环", "之徽", "之魂", "纹章")) or "纹章" in desc
                 b_tr = {m.group(1) for m in re.finditer(r"【([^】]+)】", desc) if m.group(1) in all_trait_names}
                 for tn in all_trait_names:
                     if tn in anm:
@@ -738,16 +752,23 @@ class S19RatingEngine:
                     prev = aug_trait_signals.get(tn)
                     if not prev or w > prev[1]:
                         aug_trait_signals[tn] = (anm, w)
+                        aug_trait_is_emblem[tn] = is_emb_aug
 
-            # 3) Archetype signals (Reroll / Econ Fast-8-9 / AD / AP / Artifact Forge)
+            # 3) Archetype signals (Reroll / Econ Fast-8-9 / Melee-Frontline / Stall / AD / AP / Artifact Forge)
             if w >= 0.50:
+                is_melee_aug = anm in _melee_only_augs or "前2排" in desc
+                is_stall_aug = anm in _stall_only_augs
+                if is_melee_aug and w > best_melee_sig[0]:
+                    best_melee_sig = (w, anm)
+                if is_stall_aug and w > best_stall_sig[0]:
+                    best_stall_sig = (w, anm)
                 if any(k in full_txt for k in reroll_kws) and w > best_reroll_sig[0]:
                     best_reroll_sig = (w, anm)
                 if any(k in full_txt for k in econ_kws) and w > best_econ_sig[0]:
                     best_econ_sig = (w, anm)
-                if any(k in full_txt for k in ad_kws) and w > best_ad_sig[0]:
+                if not is_melee_aug and not is_stall_aug and any(k in full_txt for k in ad_kws) and w > best_ad_sig[0]:
                     best_ad_sig = (w, anm)
-                if not is_tank_item_aug and any(k in full_txt for k in ap_kws) and w > best_ap_sig[0]:
+                if not is_tank_item_aug and not is_melee_aug and not is_stall_aug and any(k in full_txt for k in ap_kws) and w > best_ap_sig[0]:
                     best_ap_sig = (w, anm)
                 if any(k in full_txt for k in ("神器锻造器", "便携锻炉", "活体锻炉", "随机神器")) and w > best_art_forge_sig[0]:
                     best_art_forge_sig = (w, anm)
@@ -797,6 +818,22 @@ class S19RatingEngine:
             is_fast89 = (not is_reroll) and (max_carry_cost >= 4 or len(comp_apis) >= 9)
             is_ap_comp = sum(1 for k in ("珠光", "虚空", "莫雷洛", "蓝霸符", "灭世者", "纳什", "大天使") if k in carry_item_names) >= 2
             is_ad_comp = sum(1 for k in ("无尽", "轻语", "海妖", "鬼索", "饮血", "泰坦", "斯特拉克", "死亡之刃") if k in carry_item_names) >= 2
+            melee_carries = sum(
+                1 for capi in carry_apis
+                if capi in self.ds.champions and _parse_int(self.ds.champions[capi].attack_range, 1) <= 2
+            )
+            is_melee_carry_comp = (
+                comp_trait_by_name.get("护卫", 0) >= 6
+                or comp_trait_by_name.get("舞者", 0) >= 4
+                or (carry_apis and melee_carries >= max(1, len(carry_apis) - 1) and "牛头" not in cname and "阿萝拉" not in cname)
+            )
+            is_stall_frontline_comp = (
+                comp_trait_by_name.get("护卫", 0) >= 4
+                or comp_trait_by_name.get("主宰", 0) >= 4
+                or comp_trait_by_name.get("古典乐", 0) >= 4
+                or comp_trait_by_name.get("爵士乐", 0) >= 3
+                or ("阿利斯塔" in {self.ds.champions[a].display_name for a in comp_apis})
+            )
 
             # 0. Inspected core champion (e.g. right-clicked 顶流明星 5-cost Zeri on bench!) -> top priority!
             if inspected_api:
@@ -901,10 +938,12 @@ class S19RatingEngine:
                         for _, _, aug_nm, _, _ in art_matches:
                             counted_aug_names.add(aug_nm.rstrip("+").strip())
 
-                # 1b. Trait-specific / Emblem augment match
+                # 1b. Trait-specific / Emblem augment match (Emblems also unlock >=2-unit Hot cores like 非主流·阿萝拉&梅尔!)
                 for tn, (aug_nm, w) in aug_trait_signals.items():
-                    if comp_trait_by_name.get(tn, 0) >= 3:
-                        score += 24.0 * w
+                    t_cnt = comp_trait_by_name.get(tn, 0)
+                    is_emb_s = aug_trait_is_emblem.get(tn, False)
+                    if t_cnt >= 3 or (is_emb_s and t_cnt >= 2 and bucket == "hot"):
+                        score += (24.0 if t_cnt >= 3 else 17.0) * w
                         reasons.append(f"✨羁绊符文:{aug_nm}")
                         counted_aug_names.add(aug_nm.rstrip("+").strip())
                         if is_emblem_gated and ((tn == "五杀乐队" and "[需五杀转]" in cname) or (tn == "K/DA" and "[KDA转上限]" in cname)):
@@ -921,7 +960,14 @@ class S19RatingEngine:
                         score += sum(12.0 * _aug_quality_weight(aa) for aa in good_hits[:2])
                         reasons.append("优先符文:" + "/".join(dict.fromkeys(aa.augment.name for aa in good_hits[:2])))
 
-                # 1d. Semantic archetype fit (Reroll / Fast-8-9 Econ / AD / AP / Artifact Forge)
+                # 1d. Semantic archetype fit (Melee-Frontline / Stall / Reroll / Fast-8-9 Econ / AD / AP / Artifact Forge)
+                if best_melee_sig[0] >= 0.60 and is_melee_carry_comp:
+                    score += 18.0 * best_melee_sig[0]
+                    reasons.append(f"⚔️前排主C绝配:{best_melee_sig[1]}")
+                if best_stall_sig[0] >= 0.70 and is_stall_frontline_comp:
+                    score += 11.0 * best_stall_sig[0]
+                    if not any("符文" in r or "契合" in r for r in reasons):
+                        reasons.append(f"🛡️硬前排持久战:{best_stall_sig[1]}")
                 if best_reroll_sig[0] >= 0.70 and is_reroll:
                     score += 13.0 * best_reroll_sig[0]
                     if not any("符文" in r for r in reasons):
@@ -1014,13 +1060,17 @@ class S19RatingEngine:
 
 
 def _clean_ocr_text(s: str, keep_plus: bool = False) -> str:
-    txt = str(s or "")
-    # Normalize Unicode Roman numerals so 珠光莲花Ⅱ / 珠光莲花Ⅰ match 珠光莲花 II / I cleanly
+    txt = str(s or "").strip()
+    # Normalize Unicode Roman numerals so 珠光莲花Ⅱ / Drop Ⅱ match cleanly
     txt = (
         txt.replace("Ⅲ", "iii").replace("ⅲ", "iii")
         .replace("Ⅱ", "ii").replace("ⅱ", "ii")
         .replace("Ⅰ", "i").replace("ⅰ", "i")
     )
+    # Normalize whitespace-separated ASCII Roman slips BEFORE stripping spaces (e.g. "Drop 11" / "Drop ll" / "Drop 2" -> "Drop ii")
+    txt = re.sub(r"(?<=[A-Za-z])\s+(?:111|lll|3)$", "iii", txt)
+    txt = re.sub(r"(?<=[A-Za-z])\s+(?:11|ll|2)$", "ii", txt)
+    txt = re.sub(r"(?<=[A-Za-z])\s+(?:1|l|丨)$", "i", txt)
     if keep_plus:
         txt = re.sub(r"[\s·•【】\[\]()（）:：\-—_/\\|,.，。!！?？]+", "", txt).lower()
     else:
@@ -1153,6 +1203,7 @@ class ScreenOCRAnalyzer:
         self._tables_ds_key: Tuple[int, int] = (0, 0)
         self._aug_exact: Dict[str, Augment] = {}
         self._aug_pairs: List[Tuple[Augment, str]] = []
+        self._aug_variants_by_name: Dict[str, List[Augment]] = {}
         self._eq_exact: Dict[str, Equip] = {}
         self._eq_pairs: List[Tuple[Equip, str]] = []
         self._trait_pairs: List[Tuple[Trait, str]] = []
@@ -1195,7 +1246,24 @@ class ScreenOCRAnalyzer:
         ds_key = (id(ds), len(ds.augments))
         if self._tables_ds_key == ds_key and self._aug_pairs:
             return
-        unique_augs: Dict[str, Augment] = {a.name: a for a in ds.augments.values()}
+        # Sort base (non-Plus/Minus) variants first so same-name PC augments like 盲盒 (2-1 S / 3-2 A / 4-2 B)
+        # default to the base 2-1 variant instead of being overwritten by DA_BlindBoxPlusPlus!
+        ordered_augs = sorted(
+            ds.augments.values(),
+            key=lambda x: (
+                1 if ("Plus" in (x.api_name or "") or "Minus" in (x.api_name or "") or x.name.endswith("+")) else 0,
+                len(x.api_name or ""),
+            ),
+        )
+        unique_augs: Dict[str, Augment] = {}
+        variants_by_name: Dict[str, List[Augment]] = {}
+        for a in ordered_augs:
+            variants_by_name.setdefault(a.name, [])
+            if all(v.api_name != a.api_name for v in variants_by_name[a.name]):
+                variants_by_name[a.name].append(a)
+            if a.name not in unique_augs:
+                unique_augs[a.name] = a
+        self._aug_variants_by_name = variants_by_name
         aug_pairs: List[Tuple[Augment, str]] = []
         # Also include alternate localized / OCR-safe aliases for tricky S19 augments (e.g. 珠光莲花 I/II, 爆点, 拼盘天梯)
         extra_ocr_aliases: Dict[str, Tuple[str, ...]] = {
@@ -1235,7 +1303,7 @@ class ScreenOCRAnalyzer:
 
         special_equips = [
             e for e in ds.equips.values()
-            if e.is_show and (e.item_type in ("3", "6")) and "宝箱" not in e.name
+            if e.is_show and (e.item_type in ("3", "5", "6") or e.is_emblem) and "宝箱" not in e.name
         ]
         eq_exact: Dict[str, Equip] = {}
         eq_pairs: List[Tuple[Equip, str]] = []
@@ -1360,6 +1428,33 @@ class ScreenOCRAnalyzer:
                 best_eq = eq
         return best_eq if best_sc >= 0.76 else None
 
+    @staticmethod
+    def _detect_stage_from_hits(top_hits: List[Tuple[str, float, float]]) -> str:
+        """Extract current Augment stage ('2-1' | '3-2' | '4-2') from top-center HUD OCR hits."""
+        for txt, _, _ in top_hits:
+            m = re.search(r"(?<!\d)([234])\s*[-—–]\s*([12])(?!\d)", str(txt or ""))
+            if m:
+                stg = f"{m.group(1)}-{m.group(2)}"
+                if stg in ("2-1", "3-2", "4-2"):
+                    return stg
+        return ""
+
+    def _resolve_stage_variant(self, aug: Augment, stage: str, rating_engine: S19RatingEngine) -> Augment:
+        """When multiple PC variants share one CN name (e.g. 盲盒 2-1/3-2/4-2), pick the exact variant for `stage`."""
+        if not stage:
+            return aug
+        variants = self._aug_variants_by_name.get(aug.name) or []
+        if len(variants) <= 1:
+            return aug
+        live = getattr(rating_engine, "live_stats", None)
+        if not live:
+            return aug
+        for cand in variants:
+            st = live.augments_by_api.get(cand.api_name)
+            if st and stage in (getattr(st, "stage_tiers", None) or {}):
+                return cand
+        return aug
+
     def _match_augments_and_items(
         self,
         center_hits: List[Tuple[str, float, float]],
@@ -1367,6 +1462,7 @@ class ScreenOCRAnalyzer:
         ds: SeasonDataset,
         rating_engine: S19RatingEngine,
         current_comp: Optional[TeamComp],
+        stage: str = "",
     ) -> Tuple[List[AugmentAnalysis], List[SpecialItemAnalysis]]:
         self._ensure_match_tables(ds)
         matched_augs: List[Tuple[float, float, Augment]] = []
@@ -1374,12 +1470,13 @@ class ScreenOCRAnalyzer:
         for txt, cx, ty in center_hits:
             aug = self._match_best_augment(txt)
             if aug and aug.name not in seen_aug_names:
+                aug = self._resolve_stage_variant(aug, stage, rating_engine)
                 matched_augs.append((cx, ty, aug))
                 seen_aug_names.add(aug.name)
         matched_augs.sort(key=lambda x: x[0])
         det_augs: List[AugmentAnalysis] = []
         for cx, ty, aug in matched_augs[:4]:
-            an = rating_engine.rate_augment(aug, current_comp)
+            an = rating_engine.rate_augment(aug, current_comp, stage=stage)
             an.screen_anchor_norm = (cx, ty)
             det_augs.append(an)
 
@@ -1473,6 +1570,18 @@ class ScreenOCRAnalyzer:
             max_cards=3,
         )
         if len(valid_augs) >= 2:
+            # Lightweight top-bar stage crop (only runs when Augment cards are on screen!) -> exact 2-1/3-2/4-2 PC tier!
+            stage_hits = self._ocr_crop(full_img_rgb, (0.34, 0.00, 0.66, 0.09), max_width=420)
+            det_stage = self._detect_stage_from_hits(stage_hits)
+            if det_stage:
+                res.detected_stage = det_stage
+                rerated = []
+                for an in valid_augs:
+                    st_aug = self._resolve_stage_variant(an.augment, det_stage, rating_engine)
+                    na = rating_engine.rate_augment(st_aug, current_comp, stage=det_stage)
+                    na.screen_anchor_norm = an.screen_anchor_norm
+                    rerated.append(na)
+                valid_augs = rerated
             res.detected_augments = valid_augs
             return res
 
@@ -1514,12 +1623,14 @@ class ScreenOCRAnalyzer:
         shop_hits = self._ocr_crop(img_rgb, (0.16, 0.78, 0.84, 0.99), max_width=960)
         # Right-side Champion Inspector panel (e.g. right-clicking 顶流明星 5-cost Zeri on bench!)
         inspect_hits = self._ocr_crop(img_rgb, (0.83, 0.15, 1.00, 0.62), max_width=420)
-        # Top encounter / portal banner (e.g. 顶流明星 / 三纹章魔像 / 神器锻造器 / 棱彩终局)
-        top_hits = self._ocr_crop(img_rgb, (0.26, 0.01, 0.78, 0.19), max_width=560)
+        # Top encounter / portal banner + stage badge (e.g. 2-1 / 3-2 / 4-2 / 顶流明星 / 三纹章魔像)
+        top_hits = self._ocr_crop(img_rgb, (0.26, 0.00, 0.78, 0.19), max_width=560)
+        det_stage = self._detect_stage_from_hits(top_hits)
+        res.detected_stage = det_stage
 
         res.raw_texts = [t for t, _, _ in center_hits + trait_hits + shop_hits + inspect_hits + top_hits]
         raw_augs, raw_items = self._match_augments_and_items(
-            center_hits, shop_hits, ds, rating_engine, current_comp
+            center_hits, shop_hits, ds, rating_engine, current_comp, stage=det_stage
         )
         # Apply same strict horizontal choice-row filter so side drawers & stray tooltips never hijack Ctrl+5!
         res.detected_augments = self._filter_horizontal_choice_row(

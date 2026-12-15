@@ -35,7 +35,12 @@ METATFT_PC_ITEMS_URL = (
     "https://api-hc.metatft.com/tft-stat-api/items"
     "?queue=1100&patch=current&days=2&rank=CHALLENGER,GRANDMASTER,MASTER"
 )
+METATFT_PC_UNITS_URL = (
+    "https://api-hc.metatft.com/tft-stat-api/units"
+    "?queue=1100&patch=current&days=2&rank=CHALLENGER,GRANDMASTER,MASTER"
+)
 METATFT_PC_UNIT_ITEMS_URL = "https://api-hc.metatft.com/tft-comps-api/unit_items"
+_SEVEN_COST_APIS = {"DA_Rakan19", "DA_Smeech19", "DA_Sona19", "DA_BaronNashor19"}
 
 PC_SNAPSHOT_CDN_URLS = (
     "https://cdn.jsdelivr.net/gh/maomaousst-spec/tft-s19-assistant@main/pc_meta_snapshot.json",
@@ -144,9 +149,34 @@ def fetch_pc_meta_snapshot(timeout_sec: int = 12) -> Optional[Dict[str, Any]]:
     except Exception:
         pass
 
-    # 3. MetaTFT PC Unit-Item Stats (1.8M+ PC games -> per-item best champion holders!)
+    # 3a. MetaTFT PC Master+ Unit Baselines (needed for True Item Delta so 7-costs like 洛/史密奇/娑娜 don't hijack holders!)
+    unit_base_avg: Dict[str, float] = {}
+    try:
+        r_u = requests.get(METATFT_PC_UNITS_URL, headers=HEADERS, timeout=timeout_sec)
+        if r_u.status_code == 200:
+            acc_u: Dict[str, List[float]] = {}
+            for row in r_u.json().get("results") or []:
+                ua = normalize_unit_api(str(row.get("unit") or "").strip())
+                pl = row.get("places") or []
+                if not ua or len(pl) < 8:
+                    continue
+                n = sum(int(pl[i] or 0) for i in range(8))
+                if n <= 0:
+                    continue
+                tot_p = sum((i + 1) * int(pl[i] or 0) for i in range(8))
+                a_pair = acc_u.setdefault(ua, [0.0, 0.0])
+                a_pair[0] += n
+                a_pair[1] += tot_p
+            for ua, (n_tot, p_tot) in acc_u.items():
+                if n_tot > 0:
+                    unit_base_avg[ua] = p_tot / n_tot
+    except Exception:
+        pass
+
+    # 3b. MetaTFT PC Unit-Item Stats (1.8M+ PC games -> True-Delta ranked per-item best champion holders!)
     holders_by_item: Dict[str, List[Dict[str, Any]]] = {}
     try:
+        import math as _math
         r_ui = requests.get(METATFT_PC_UNIT_ITEMS_URL, headers=HEADERS, timeout=timeout_sec + 4)
         if r_ui.status_code == 200:
             ui_rows = r_ui.json().get("results") or []
@@ -176,17 +206,28 @@ def fetch_pc_meta_snapshot(timeout_sec: int = 12) -> Optional[Dict[str, Any]]:
                 if not flat:
                     continue
                 max_c = max(x[1] for x in flat)
-                min_c = max(35, int(max_c * 0.05))
+                min_c = max(40, int(max_c * 0.06))
                 viable = [x for x in flat if x[1] >= min_c] or flat
-                # Empirical-Bayes smoothed average placement (prior=4.50, K=120) so mainstream top holders win cleanly
-                viable.sort(key=lambda x: ((x[2] * x[1] + 4.50 * 120.0) / (x[1] + 120.0), -x[1]))
+                # Rank by True Item Delta (item_on_unit_avg - unit_base_avg) with Empirical-Bayes shrinkage
+                # + mainstream log-volume bonus + 7-cost survivorship penalty!
+                scored_h: List[Tuple[float, str, int, float, float]] = []
+                for u_api, cnt, avg_p in viable:
+                    base_avg = unit_base_avg.get(u_api, 4.45)
+                    raw_delta = avg_p - base_avg
+                    shrunk_delta = (raw_delta * cnt) / (cnt + 150.0)
+                    vol_bonus = _math.log10(max(10, cnt)) * 0.22
+                    seven_pen = 0.28 if u_api in _SEVEN_COST_APIS else 0.0
+                    rank_sc = shrunk_delta - vol_bonus + seven_pen + (avg_p - 4.30) * 0.18
+                    scored_h.append((rank_sc, u_api, cnt, avg_p, raw_delta))
+                scored_h.sort(key=lambda x: x[0])
                 holders_by_item[it_api] = [
                     {
                         "unit_api": u_api,
                         "samples": cnt,
                         "avg_placement": round(avg_p, 2),
+                        "delta": round(raw_delta, 2),
                     }
-                    for u_api, cnt, avg_p in viable[:8]
+                    for _, u_api, cnt, avg_p, raw_delta in scored_h[:8]
                 ]
     except Exception:
         pass
