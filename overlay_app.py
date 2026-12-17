@@ -65,7 +65,7 @@ GAME_CANDIDATES = (
     ("RiotWindowClass", "League of Legends (TM) Client"),  # Classic LoL / TFT client
 )
 
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.6"
 GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/maomaousst-spec/tft-s19-assistant/releases/latest"
 
 
